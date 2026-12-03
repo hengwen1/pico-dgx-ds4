@@ -8,8 +8,7 @@ fn usage() -> ! {
     eprintln!(
         "usage:
   dsfront serve [options]                             the OpenAI-compatible server
-      --listen ADDR             127.0.0.1:18890; repeat it for more (loopback or specific addresses;
-                                never 0.0.0.0 or ::)
+      --listen ADDR             127.0.0.1:18890; repeat it for more
       --engine-socket PATH      /tmp/dsgb10-engine.sock
       --api-key-file PATH       require this bearer key (the file's content, trimmed)
       --model-name NAME         deepseek-v4.1-flash-uncensored
@@ -101,12 +100,6 @@ fn serve(args: &[String]) {
         .collect();
     if listen.is_empty() {
         listen.push("127.0.0.1:18890".parse().unwrap());
-    }
-    for a in &listen {
-        if unspecified(a.ip()) {
-            eprintln!("refusing to listen on {a}: bind to loopback or specific addresses");
-            std::process::exit(2);
-        }
     }
     let api_key = opt(args, "--api-key-file").map(|p| {
         let k = std::fs::read_to_string(&p).unwrap_or_else(|e| {
@@ -201,14 +194,6 @@ fn serve(args: &[String]) {
             eprintln!("{}", saver.save_sessions(t, table_age_s));
         }
     });
-}
-
-/// 0.0.0.0, ::, and :: with 0.0.0.0 mapped into it: every address of the box
-fn unspecified(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_unspecified(),
-        std::net::IpAddr::V6(v6) => v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()),
-    }
 }
 
 /// One command to a server's admin socket (gate.rs); prints the one-line answer. Exit 2 when there

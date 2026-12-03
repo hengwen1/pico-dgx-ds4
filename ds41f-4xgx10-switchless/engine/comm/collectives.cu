@@ -71,7 +71,7 @@ template <bool kBf16>
 __global__ void __launch_bounds__(kThreads) reduce_scatter_kernel(DevChannel ch, const uint4* in, uint4* out, uint32_t nbytes) {
   const uint64_t s = next_seq(ch);
   uint4* sb = (uint4*)send_buf(ch, s);
-  const uint32_t chunks = nbytes / 16, qchunks = chunks / 4;
+  const uint32_t chunks = nbytes / 16, qchunks = chunks / (uint32_t)ch.world;
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   for (uint32_t c = t0; c < chunks; c += stride) sb[c] = in[c];
   post_grid(ch, s, nbytes, kOpReduceScatter);
@@ -81,7 +81,7 @@ __global__ void __launch_bounds__(kThreads) reduce_scatter_kernel(DevChannel ch,
   finish_grid(ch, s);
 }
 
-// Two collectives per chunk: reduce-scatter s (each rank sums its quarter, straight into its send
+// Two collectives per chunk: reduce-scatter s (each rank sums its shard, straight into its send
 // buffer for s + 1) and all-gather s + 1. Pipelined one deep: chunk i + 1's reduce-scatter is
 // posted as soon as chunk i's all-gather has arrived, and chunk i is copied out while it travels.
 // That posts s + 2 before s + 1 is consumed, which the three buffer sets allow (ring.h). wait_all's
@@ -93,6 +93,7 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_kernel(DevChannel ch,
   const uint64_t s0 = next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t nchunks = (nbytes + chunk - 1) / chunk;
+  const uint32_t W = (uint32_t)ch.world;
   auto len = [&](size_t i) { return (uint32_t)(nbytes - i * chunk < chunk ? nbytes - i * chunk : chunk); };
   // copy chunk i in and post its reduce-scatter (seq s)
   auto scatter = [&](size_t i, uint64_t s) {
@@ -102,20 +103,20 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_kernel(DevChannel ch,
     for (uint32_t j = t0; j < chunks; j += stride) sb[j] = cin[j];
     post_grid(ch, s, len(i), kOpReduceScatter);
   };
-  // reduce this rank's quarter of chunk i's reduce-scatter s and post it as all-gather s + 1
+  // reduce this rank's shard of chunk i's reduce-scatter s and post it as all-gather s + 1
   auto reduce = [&](size_t i, uint64_t s) {
-    const uint32_t qchunks = len(i) / 64;
+    const uint32_t qchunks = len(i) / (16U * W);
     wait_all(ch, s);
     uint4* red = (uint4*)send_buf(ch, s + 1);
     const size_t qoff = (size_t)ch.rank * qchunks * 16;
     for (uint32_t j = t0; j < qchunks; j += stride) red[j] = reduce16<kBf16>(ch, s, qoff + (size_t)j * 16);
-    post_grid(ch, s + 1, len(i) / 4);
+    post_grid(ch, s + 1, len(i) / W);
   };
   // copy chunk i's all-gather s + 1 out (it has arrived)
   auto gather = [&](size_t i, uint64_t s) {
-    const uint32_t qchunks = len(i) / 64;
+    const uint32_t qchunks = len(i) / (16U * W);
     uint4* cout = out + i * (chunk / 16);
-    for (int k = 0; k < kRanks; k++) {
+    for (int k = 0; k < ch.world; k++) {
       const uint8_t* p = src(ch, s + 1, k);
       for (uint32_t j = t0; j < qchunks; j += stride) cout[(size_t)k * qchunks + j] = ld_cv16(p + (size_t)j * 16);
     }
@@ -132,13 +133,14 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_kernel(DevChannel ch,
   finish_grid(ch, s0 + 2 * nchunks - 1);
 }
 
-// allreduce_bulk_kernel<false> with the reduced quarter rounded to bf16 before its all-gather (collectives.h:
+// allreduce_bulk_kernel<false> with the reduced shard rounded to bf16 before its all-gather (collectives.h:
 // allreduce_bulk_f32_bf16). A 16-byte unit of the fp32 chunk becomes an 8-byte unit of the all-gather and of out.
 __global__ void __launch_bounds__(kThreads) allreduce_bulk_f32_bf16_kernel(DevChannel ch, const uint4* in, uint2* out,
                                                                            size_t nbytes, uint32_t chunk) {
   const uint64_t s0 = next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t nchunks = (nbytes + chunk - 1) / chunk;
+  const uint32_t W = (uint32_t)ch.world;
   auto len = [&](size_t i) { return (uint32_t)(nbytes - i * chunk < chunk ? nbytes - i * chunk : chunk); };
   auto scatter = [&](size_t i, uint64_t s) {
     const uint32_t chunks = len(i) / 16;
@@ -148,7 +150,7 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_f32_bf16_kernel(DevCh
     post_grid(ch, s, len(i), kOpReduceScatter);
   };
   auto reduce = [&](size_t i, uint64_t s) {
-    const uint32_t qchunks = len(i) / 64;
+    const uint32_t qchunks = len(i) / (16U * W);
     wait_all(ch, s);
     uint2* red = (uint2*)send_buf(ch, s + 1);
     const size_t qoff = (size_t)ch.rank * qchunks * 16;
@@ -158,12 +160,12 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_f32_bf16_kernel(DevCh
                             __float2bfloat16_rn(a.w)};
       red[j] = *(const uint2*)b;
     }
-    post_grid(ch, s + 1, len(i) / 8);
+    post_grid(ch, s + 1, len(i) / (2U * W));
   };
   auto gather = [&](size_t i, uint64_t s) {
-    const uint32_t qchunks = len(i) / 64;
+    const uint32_t qchunks = len(i) / (16U * W);
     uint2* cout = out + i * (chunk / 16);
-    for (int k = 0; k < kRanks; k++) {
+    for (int k = 0; k < ch.world; k++) {
       const uint2* p = (const uint2*)src(ch, s + 1, k);
       for (uint32_t j = t0; j < qchunks; j += stride) cout[(size_t)k * qchunks + j] = __ldcv(p + j);
     }
@@ -188,7 +190,7 @@ __global__ void __launch_bounds__(kThreads) allgather_kernel(DevChannel ch, cons
   for (uint32_t c = t0; c < chunks; c += stride) sb[c] = in[c];
   post_grid(ch, s, nbytes);
   wait_all(ch, s);
-  for (int k = 0; k < kRanks; k++) {
+  for (int k = 0; k < ch.world; k++) {
     const uint8_t* p = src(ch, s, k);
     for (uint32_t c = t0; c < chunks; c += stride) out[(size_t)k * chunks + c] = ld_cv16(p + (size_t)c * 16);
   }
@@ -217,7 +219,7 @@ __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch,
     wait_all(ch, s);
     if (j + 1 < nchunks) send(j + 1, s + 1);
     const uint32_t chunks = len(j) / 16;
-    for (int k = 0; k < kRanks; k++) {
+    for (int k = 0; k < ch.world; k++) {
       const uint8_t* p = src(ch, s, k);
       uint4* o = out + ((size_t)k * nbytes + j * chunk) / 16;
       for (uint32_t i = t0; i < chunks; i += stride) o[i] = ld_cv16(p + (size_t)i * 16);
@@ -226,17 +228,6 @@ __global__ void __launch_bounds__(kThreads) allgather_bulk_kernel(DevChannel ch,
   finish_grid(ch, s0 + nchunks - 1);
 }
 
-// Reduce-scatter of more than cap bytes: post i carries piece i (`piece` bytes, the last one shorter)
-// of every quarter, so quarter k of the send buffer is again rank k's. A quarter is `rows` rows of
-// `rb` bytes (row r of quarter k at in + (k rows + r) ld_in bytes; its sum at out + r ld_out), taken
-// as one stream of rows * rb bytes. Pipelined with the copies ahead:
-// piece i + 1 is copied into its send buffer while i travels, so that it is posted the moment i has
-// arrived; then i is reduced and i + 2 copied in while i + 1 travels. The copy of s + 2 reuses the
-// send buffer of s - 1, which every neighbour had received before it posted s (ring.h's rule), so the
-// NIC is done with it once s has arrived. This grid's own blocks read their parts of its quarter
-// while they reduce s - 1, which a slow block may still do: quarter k is at k len(i), so with a
-// shorter last piece one block's copy lands on another block's part. So the copy first waits until
-// every block has posted s + 1, which each does only after reducing s - 1.
 template <bool kBf16>
 __global__ void __launch_bounds__(kThreads) reduce_scatter_bulk_kernel(DevChannel ch, const uint8_t* in, size_t ld_in,
                                                                        uint8_t* out, size_t ld_out, uint32_t rows,
@@ -245,32 +236,32 @@ __global__ void __launch_bounds__(kThreads) reduce_scatter_bulk_kernel(DevChanne
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t qbytes = (size_t)rows * rb, npieces = (qbytes + piece - 1) / piece;
   const uint32_t upr = rb / 16;  // 16-byte units per row
+  const uint32_t W = (uint32_t)ch.world;
   auto len = [&](size_t i) { return (uint32_t)(qbytes - i * piece < piece ? qbytes - i * piece : piece); };
-  // byte offset of 16-byte unit u of a quarter's stream, relative to the quarter's (out's) first row
   auto at = [&](size_t u, size_t ld) { return (u / upr) * ld + (u % upr) * 16; };
   auto copy = [&](size_t i, uint64_t s) {
     const uint32_t pl = len(i) / 16;
     const size_t u0 = i * (piece / 16);
     uint4* sb = (uint4*)send_buf(ch, s);
-    for (int k = 0; k < kRanks; k++) {
+    for (int k = 0; k < ch.world; k++) {
       const uint8_t* q = in + (size_t)k * rows * ld_in;
       for (uint32_t j = t0; j < pl; j += stride) sb[(size_t)k * pl + j] = *(const uint4*)(q + at(u0 + j, ld_in));
     }
   };
   copy(0, s0);
-  post_grid(ch, s0, 4 * len(0), kOpReduceScatter);
+  post_grid(ch, s0, W * len(0), kOpReduceScatter);
   if (npieces > 1) copy(1, s0 + 1);
   for (size_t i = 0; i < npieces; i++) {
     const uint64_t s = s0 + i;
     wait_all(ch, s);
-    if (i + 1 < npieces) post_grid(ch, s + 1, 4 * len(i + 1), kOpReduceScatter);
+    if (i + 1 < npieces) post_grid(ch, s + 1, W * len(i + 1), kOpReduceScatter);
     TEST_STALL(i, npieces);
     const uint32_t pl = len(i) / 16;
     const size_t u0 = i * (piece / 16), qoff = (size_t)ch.rank * pl * 16;
     for (uint32_t j = t0; j < pl; j += stride)
       *(uint4*)(out + at(u0 + j, ld_out)) = reduce16<kBf16>(ch, s, qoff + (size_t)j * 16);
     if (i + 2 < npieces) {
-      if (i > 0) wait_posted(ch, s + 1);  // every block is done with s - 1's send buffer (see above)
+      if (i > 0) wait_posted(ch, s + 1);
       copy(i + 2, s + 2);
     }
   }
@@ -315,7 +306,7 @@ __global__ void __launch_bounds__(kThreads) allgather_multi_kernel(DevChannel ch
     if (j + 1 < nchunks) post_grid(ch, s + 1, len(j + 1));
     TEST_STALL(j, nchunks);
     const uint32_t units = len(j) / 16;
-    for (int k = 0; k < kRanks; k++) {
+    for (int k = 0; k < ch.world; k++) {
       const uint8_t* p = src(ch, s, k);
       for (uint32_t i = t0; i < units; i += stride) {
         const size_t x = j * chunk + (size_t)i * 16;
@@ -344,9 +335,8 @@ __global__ void __launch_bounds__(kA2aThreads) alltoall_rows_kernel(DevChannel c
   const uint64_t s0 = next_seq(ch);
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t qbytes = a.off[a.nseg], npieces = (qbytes + piece - 1) / piece;
+  const uint32_t W = (uint32_t)ch.world;
   auto len = [&](size_t i) { return (uint32_t)(qbytes - i * piece < piece ? qbytes - i * piece : piece); };
-  // stream offset x (a multiple of 16) -> its segment g and the byte offsets of its row in quarter 0 of
-  // in and of out; quarter k is k * rows rows further
   auto where = [&](size_t x, int& g, size_t& o_in, size_t& o_out) {
     g = 0;
     while (g + 1 < a.nseg && x >= a.off[g + 1]) ++g;
@@ -362,19 +352,17 @@ __global__ void __launch_bounds__(kA2aThreads) alltoall_rows_kernel(DevChannel c
       where(i * piece + (size_t)j * 16, g, oi, oo);
       const size_t qs = (size_t)a.rows * a.ld_in[g];
       uint4 v[kRanks];
-#pragma unroll
-      for (int k = 0; k < kRanks; k++) v[k] = *(const uint4*)(a.in[g] + k * qs + oi);
-#pragma unroll
-      for (int k = 0; k < kRanks; k++) sb[(size_t)k * pl + j] = v[k];
+      for (int k = 0; k < ch.world; k++) v[k] = *(const uint4*)(a.in[g] + k * qs + oi);
+      for (int k = 0; k < ch.world; k++) sb[(size_t)k * pl + j] = v[k];
     }
   };
   copy(0, s0);
-  post_grid(ch, s0, 4 * len(0), kOpReduceScatter);
+  post_grid(ch, s0, W * len(0), kOpReduceScatter);
   if (npieces > 1) copy(1, s0 + 1);
   for (size_t i = 0; i < npieces; i++) {
     const uint64_t s = s0 + i;
     wait_all(ch, s);
-    if (i + 1 < npieces) post_grid(ch, s + 1, 4 * len(i + 1), kOpReduceScatter);
+    if (i + 1 < npieces) post_grid(ch, s + 1, W * len(i + 1), kOpReduceScatter);
     TEST_STALL(i, npieces);
     const uint32_t pl = len(i) / 16;
     const size_t qoff = (size_t)ch.rank * pl * 16;
@@ -384,13 +372,11 @@ __global__ void __launch_bounds__(kA2aThreads) alltoall_rows_kernel(DevChannel c
       where(i * piece + (size_t)j * 16, g, oi, oo);
       const size_t qs = (size_t)a.rows * a.ld_out[g];
       uint4 v[kRanks];
-#pragma unroll
-      for (int k = 0; k < kRanks; k++) v[k] = ld_cv16(src(ch, s, k) + qoff + (size_t)j * 16);
-#pragma unroll
-      for (int k = 0; k < kRanks; k++) *(uint4*)(a.out[g] + k * qs + oo) = v[k];
+      for (int k = 0; k < ch.world; k++) v[k] = ld_cv16(src(ch, s, k) + qoff + (size_t)j * 16);
+      for (int k = 0; k < ch.world; k++) *(uint4*)(a.out[g] + k * qs + oo) = v[k];
     }
     if (i + 2 < npieces) {
-      if (i > 0) wait_posted(ch, s + 1);  // every block is done with s - 1's send buffer (see above)
+      if (i > 0) wait_posted(ch, s + 1);
       copy(i + 2, s + 2);
     }
   }
@@ -405,7 +391,7 @@ __global__ void __launch_bounds__(256) argmax_kernel(DevChannel ch, const ArgMax
   wait_all(ch, s);
   for (int r = threadIdx.x; r < rows; r += blockDim.x) {
     ArgMax best{-__int_as_float(0x7f800000), 0x7fffffff};
-    for (int k = 0; k < kRanks; k++) {
+    for (int k = 0; k < ch.world; k++) {
       const uint2 w = __ldcv((const uint2*)(src(ch, s, k)) + r);
       const ArgMax a{__uint_as_float(w.x), (int)w.y};
       if (a.v > best.v || (a.v == best.v && a.i < best.i)) best = a;
@@ -420,23 +406,36 @@ void check_size(const DevChannel& ch, size_t bytes, size_t align = 16) {
     die("comm: collective of %zu bytes (a multiple of %zu, at most %u)", bytes, align, ch.cap);
 }
 
+int comm_sm_count() {
+  static const int n = [] {
+    int d = 0, c = 0;
+    CUDA_CHECK(cudaGetDevice(&d));
+    CUDA_CHECK(cudaDeviceGetAttribute(&c, cudaDevAttrMultiProcessorCount, d));
+    return c > 0 ? c : 20;
+  }();
+  return n;
+}
+
 template <bool kBf16>
 void bulk(const DevChannel& ch, const void* in, void* out, size_t bytes, cudaStream_t st, int blocks) {
-  if (bytes % 64 || !bytes) die("comm: bulk all-reduce of %zu bytes (a multiple of 64)", bytes);
-  const uint32_t chunk = ch.cap & ~63u;
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  const size_t align = (size_t)16 * ch.world;
+  if (bytes % align || !bytes) die("comm: bulk all-reduce of %zu bytes (a multiple of %zu)", bytes, align);
+  const uint32_t chunk = ch.cap & ~((uint32_t)align - 1u);
+  const int max_b = comm_sm_count();
+  blocks = blocks < 1 ? 1 : blocks > max_b ? max_b : blocks;
   allreduce_bulk_kernel<kBf16><<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
 }
 
-// rows of rb bytes per quarter (a multiple of 16), row strides in bytes
+// rows of rb bytes per shard (a multiple of 16), row strides in bytes
 template <bool kBf16>
 void rs_bulk(const DevChannel& ch, const void* in, size_t ld_in, void* out, size_t ld_out, size_t rows, size_t rb,
              cudaStream_t st, int blocks) {
   if (rb % 16 || !rb || !rows || rows * rb > 0xffffffffull * 16 || rb > 0xffffffffu || rows > 0xffffffffu)
-    die("comm: bulk reduce-scatter of %zu rows of %zu bytes per quarter (a multiple of 16)", rows, rb);
-  const uint32_t piece = (ch.cap / 4) & ~63u;
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+    die("comm: bulk reduce-scatter of %zu rows of %zu bytes per shard (a multiple of 16)", rows, rb);
+  const uint32_t piece = (ch.cap / (uint32_t)ch.world) & ~63u;
+  const int max_b = comm_sm_count();
+  blocks = blocks < 1 ? 1 : blocks > max_b ? max_b : blocks;
   reduce_scatter_bulk_kernel<kBf16><<<blocks, kThreads, 0, st>>>(ch, (const uint8_t*)in, ld_in, (uint8_t*)out, ld_out,
                                                                   (uint32_t)rows, (uint32_t)rb, piece);
   CUDA_CHECK(cudaGetLastError());
@@ -447,7 +446,8 @@ void rs_bulk(const DevChannel& ch, const void* in, size_t ld_in, void* out, size
 int grid_for(size_t bytes) {
   const size_t chunks = (bytes + 15) / 16;
   int g = (int)((chunks + kThreads - 1) / kThreads);
-  return g < 1 ? 1 : g > 48 ? 48 : g;
+  const int max_b = comm_sm_count();
+  return g < 1 ? 1 : g > max_b ? max_b : g;
 }
 
 int block_for(size_t bytes) {
@@ -482,14 +482,14 @@ void allgather(const DevChannel& ch, const void* in, void* out, size_t nbytes, c
 
 void reduce_scatter_bf16(const DevChannel& ch, const __nv_bfloat16* in, __nv_bfloat16* out, size_t n, cudaStream_t st) {
   const size_t bytes = n * 2;
-  check_size(ch, bytes, 64);
+  check_size(ch, bytes, (size_t)16 * ch.world);
   reduce_scatter_kernel<true><<<grid_for(bytes), block_for(bytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)bytes);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void reduce_scatter_f32(const DevChannel& ch, const float* in, float* out, size_t n, cudaStream_t st) {
   const size_t bytes = n * 4;
-  check_size(ch, bytes, 64);
+  check_size(ch, bytes, (size_t)16 * ch.world);
   reduce_scatter_kernel<false><<<grid_for(bytes), block_for(bytes), 0, st>>>(ch, (const uint4*)in, (uint4*)out, (uint32_t)bytes);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -505,23 +505,28 @@ void allreduce_bulk_f32(const DevChannel& ch, const float* in, float* out, size_
 void allreduce_bulk_f32_bf16(const DevChannel& ch, const float* in, __nv_bfloat16* out, size_t n, cudaStream_t st,
                              int blocks) {
   const size_t bytes = n * 4;
-  // every chunk's quarter must be whole 16-byte units of bf16: chunks of a multiple of 128 bytes
-  if (bytes % 128 || !bytes) die("comm: bulk all-reduce to bf16 of %zu bytes (a multiple of 128)", bytes);
-  const uint32_t chunk = ch.cap & ~127u;
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  const size_t align = (size_t)32 * ch.world;
+  if (bytes % align || !bytes) die("comm: bulk all-reduce to bf16 of %zu bytes (a multiple of %zu)", bytes, align);
+  const uint32_t chunk = ch.cap & ~((uint32_t)align - 1u);
+  const int max_b = comm_sm_count();
+  blocks = blocks < 1 ? 1 : blocks > max_b ? max_b : blocks;
   allreduce_bulk_f32_bf16_kernel<<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint2*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void reduce_scatter_bulk_bf16(const DevChannel& ch, const __nv_bfloat16* in, __nv_bfloat16* out, size_t n,
                               cudaStream_t st, int blocks) {
-  if (n * 2 % 64) die("comm: bulk reduce-scatter of %zu bytes (a multiple of 64)", n * 2);
-  rs_bulk<true>(ch, in, n / 2, out, n / 2, 1, n / 2, st, blocks);
+  const size_t align = (size_t)16 * ch.world;
+  if (n * 2 % align) die("comm: bulk reduce-scatter of %zu bytes (a multiple of %zu)", n * 2, align);
+  const size_t sb = n * 2 / (size_t)ch.world;
+  rs_bulk<true>(ch, in, sb, out, sb, 1, sb, st, blocks);
 }
 
 void reduce_scatter_bulk_f32(const DevChannel& ch, const float* in, float* out, size_t n, cudaStream_t st, int blocks) {
-  if (n * 4 % 64) die("comm: bulk reduce-scatter of %zu bytes (a multiple of 64)", n * 4);
-  rs_bulk<false>(ch, in, n, out, n, 1, n, st, blocks);
+  const size_t align = (size_t)16 * ch.world;
+  if (n * 4 % align) die("comm: bulk reduce-scatter of %zu bytes (a multiple of %zu)", n * 4, align);
+  const size_t sb = n * 4 / (size_t)ch.world;
+  rs_bulk<false>(ch, in, sb, out, sb, 1, sb, st, blocks);
 }
 
 void reduce_scatter_rows_bf16(const DevChannel& ch, const __nv_bfloat16* in, size_t ld_in, __nv_bfloat16* out,
@@ -543,7 +548,8 @@ void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStre
     a.in[g] = (const uint8_t*)segs[g].in, a.out[g] = (uint8_t*)segs[g].out, a.bytes[g] = segs[g].bytes;
     a.off[g + 1] = a.off[g] + segs[g].bytes;
   }
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  const int max_b = comm_sm_count();
+  blocks = blocks < 1 ? 1 : blocks > max_b ? max_b : blocks;
   allgather_multi_kernel<<<blocks, kThreads, 0, st>>>(ch, a, ch.cap & ~63u);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -560,8 +566,9 @@ void alltoall_rows(const DevChannel& ch, const A2aSeg* segs, int nseg, int rows,
     a.ld_in[g] = e.ld_in, a.ld_out[g] = e.ld_out, a.rb[g] = e.rb;
     a.off[g + 1] = a.off[g] + (size_t)rows * e.rb;
   }
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
-  alltoall_rows_kernel<<<blocks, kA2aThreads, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
+  const int max_b = comm_sm_count();
+  blocks = blocks < 1 ? 1 : blocks > max_b ? max_b : blocks;
+  alltoall_rows_kernel<<<blocks, kA2aThreads, 0, st>>>(ch, a, (ch.cap / (uint32_t)ch.world) & ~63u);
   CUDA_CHECK(cudaGetLastError());
 }
 

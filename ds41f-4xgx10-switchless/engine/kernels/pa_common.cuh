@@ -48,10 +48,40 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], const uint32_t (&a)[4], 
 // D += A (16x64 e2m1, row) * B (64x8 e2m1, col), one ue8m0 scale per 32 of K (as attn's indexer).
 __device__ __forceinline__ void mma_fp4(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                         uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1100
+  auto e2m1x2_h = [](uint32_t v) {
+    uint32_t r;
+    asm("{.reg .b8 lo; cvt.u8.u32 lo, %1; cvt.rn.f16x2.e2m1x2 %0, lo;}" : "=r"(r) : "r"(v));
+    return r;
+  };
+  auto mma_half = [&](uint32_t x0, uint32_t x1, uint32_t y0, uint32_t sfa, uint32_t sfb) {
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    const uint32_t fa0[4] = {e2m1x2_h(x0), e2m1x2_h(x1), e2m1x2_h(x0 >> 8), e2m1x2_h(x1 >> 8)};
+    mma_f16(acc, fa0, e2m1x2_h(y0), e2m1x2_h(y0 >> 8));
+    const uint32_t fa1[4] = {e2m1x2_h(x0 >> 16), e2m1x2_h(x1 >> 16), e2m1x2_h(x0 >> 24), e2m1x2_h(x1 >> 24)};
+    mma_f16(acc, fa1, e2m1x2_h(y0 >> 16), e2m1x2_h(y0 >> 24));
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const uint32_t sa0 = __shfl_sync(0xffffffffu, sfa, g * 4) & 0xFFu;
+    const uint32_t sa1 = __shfl_sync(0xffffffffu, sfa, g * 4 + 1) & 0xFFu;
+    const uint32_t sb0 = __shfl_sync(0xffffffffu, sfb, (2 * t) * 4) & 0xFFu;
+    const uint32_t sb1 = __shfl_sync(0xffffffffu, sfb, (2 * t + 1) * 4) & 0xFFu;
+    const float f_a0 = sa0 ? __uint_as_float(sa0 << 23) : 0x1p-127f;
+    const float f_a1 = sa1 ? __uint_as_float(sa1 << 23) : 0x1p-127f;
+    const float f_b0 = sb0 ? __uint_as_float(sb0 << 23) : 0x1p-127f;
+    const float f_b1 = sb1 ? __uint_as_float(sb1 << 23) : 0x1p-127f;
+    d[0] = fmaf(acc[0], f_a0 * f_b0, d[0]);
+    d[1] = fmaf(acc[1], f_a0 * f_b1, d[1]);
+    d[2] = fmaf(acc[2], f_a1 * f_b0, d[2]);
+    d[3] = fmaf(acc[3], f_a1 * f_b1, d[3]);
+  };
+  mma_half(a0, a1, b0, sa & 0xFFu, sb & 0xFFu);
+  mma_half(a2, a3, b1, (sa >> 8) & 0xFFu, (sb >> 8) & 0xFFu);
+#else
   asm("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+#endif
 }
 
 // two e4m3 (low byte first) -> f16x2, exact

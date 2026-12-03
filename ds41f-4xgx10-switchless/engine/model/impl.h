@@ -49,17 +49,24 @@ T* halloc(size_t n) {  // pinned, mapped host memory (the GPU reads it in place)
 constexpr int kMaxSplits = 2 + kIdxTopk / 64;  // sparse_attn split-K: 2 window blocks + 8 selected blocks
 constexpr size_t kEngramSegMax = (size_t)kMaxRows * kEngramCols * kEngramRow;  // one rank owning every cell
 
+struct Exl3Mat {
+  const uint16_t* trellis = nullptr;
+  const __half* suh = nullptr;
+  const __half* svh = nullptr;
+  int N = 0, K = 0, bpw = 0;
+};
+
 struct LayerW {
   const uint8_t *wqa, *sqa, *wkv, *skv, *wqb, *sqb, *woa, *soa, *wob, *sob;
   const bf16 *q_norm, *kv_norm, *attn_norm, *ffn_norm;
   const float* sink;
-  // compressor (kv sources): this rank's 128 rows of wkv / wgate, the norm, the index key projection
+  // compressor (kv sources): this rank's kCompPart rows of wkv / wgate, the norm, the index key projection
   const bf16 *c_wkv = nullptr, *c_wgate = nullptr, *c_norm = nullptr, *c_wk = nullptr, *c_knorm = nullptr;
   // indexer (index sources; replicated)
   const uint8_t *ix_wqb = nullptr, *ix_sqb = nullptr;
   const bf16* ix_wproj = nullptr;
   // FFN
-  uint8_t* gate = nullptr;  // bf16 [384][5120], tile_fp8 layout: every rank's 96 rows, all-gathered at bind
+  uint8_t* gate = nullptr;  // bf16 [384][5120], tile_fp8 layout: every rank's kGatePart rows, all-gathered at bind
   const float* gate_bias = nullptr;
   const float* gate_bias_vl = nullptr;  // vision: image-span rows' selection bias (nullptr: the file lacks it)
   dsk::MoeWeights moe{};
@@ -72,6 +79,12 @@ struct LayerW {
   // prefill only (prefill.cu): bf16 weights in the GEMMs' tiled layout, made on the first prefill
   uint8_t *p_ckv = nullptr, *p_cgate = nullptr, *p_wproj = nullptr;
   uint32_t* p_hcfn[2] = {};  // hc_fn as dsk::hc_fn_parts
+  // EXL3 weights (when Model::Impl::is_exl3)
+  Exl3Mat ex_wqa{}, ex_wkv{}, ex_wqb{}, ex_woa[kOGroups]{}, ex_wob{};
+  Exl3Mat ex_ckv{}, ex_cgate{}, ex_ix_wqb{}, ex_ewkv{};
+  Exl3Mat ex_sh1{}, ex_sh3{}, ex_sh2{};
+  dsk::Exl3MoeWeights ex_moe{};
+  int ex_moe_bpw = 0;
 };
 
 struct KvSrc {  // a kv-source layer's compressed KV, index keys and compressor carry (replicated)
@@ -131,6 +144,13 @@ struct Model::Impl {
   const bf16 *embed = nullptr, *norm_w = nullptr;
   const uint8_t* head = nullptr;
   bool head_coded = false;  // head holds the coded head (code_head): the head GEMVs read it with gemv_bf16x*
+  // EXL3 weights & decode/wide64 scratch (allocated in bind() when is_exl3)
+  bool is_exl3 = false;
+  detail::Exl3Mat ex_head{};
+  __half *ex_xh = nullptr, *ex_sh_xh = nullptr;
+  bf16 *ex_o_mid = nullptr, *ex_sh_up1 = nullptr, *ex_sh_up3 = nullptr, *ex_engram_x = nullptr;
+  float* ex_sh_out = nullptr;
+  void *ex_moe_ws = nullptr, *ex_gemm_ws = nullptr;
 
   // state: Options::slots session slots side by side, slot s at slot 0's pointers + s strides. ring_kv,
   // ring_sc and kvs are the current slot's (use_slot), which the eager paths act on; a step reaches each
@@ -236,7 +256,11 @@ struct Model::Impl {
   uint8_t *inj_h, *inj_g;  // staging [R][20480] bf16 + [R][4] f32 (pinned), gathered (device)
   std::vector<uint8_t> dump_buf;
 
+#ifdef DSGB10_SM110
+  dsk::GemvCfg c8k{1, 1, 4}, c8{1, 1, 4}, cwoa{1, 4, 4}, cgate{1, 1, 8}, chead{2, 1, 8};
+#else
   dsk::GemvCfg c8k{1, 1, 8}, c8{1, 1, 16}, cwoa{1, 4, 4}, cgate{1, 1, 8}, chead{2, 1, 16};
+#endif
 
   std::unique_ptr<detail::Prefill> pf;
   std::unique_ptr<detail::Store> store_s;

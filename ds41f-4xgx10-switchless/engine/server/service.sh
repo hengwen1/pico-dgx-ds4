@@ -99,8 +99,11 @@ settings() {
 addrs() { tr ', ' '\n\n' <<< "$ADDR" | sed '/^$/d'; }
 urls() { addrs | sed "s|.*|http://&:$PORT/v1|" | paste -sd' '; }
 health() {
-  local a
-  for a in $(addrs); do curl -s -m 3 -o /dev/null -w '%{http_code} ' "http://$a:$PORT/health"; done
+  local a h
+  for a in $(addrs); do
+    h=$a; [ "$h" = 0.0.0.0 ] && h=127.0.0.1
+    curl -s -m 3 -o /dev/null -w '%{http_code} ' "http://$h:$PORT/health"
+  done
 }
 health_ok() {
   local c
@@ -112,7 +115,7 @@ check() {
   [ -n "$(addrs)" ] || die "DSGB10_ADDR is empty"
   for a in $(addrs); do
     case $a in
-      0.0.0.0 | :: | '[::]' | '*') die "will not listen on '$a': specific addresses only, never 0.0.0.0 (HTTP stays off public interfaces)" ;;
+      :: | '[::]' | '*') die "will not listen on '$a': IPv4 addresses only" ;;
     esac
     [[ $a =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "'$a' in DSGB10_ADDR is not an IPv4 address"
   done
@@ -613,7 +616,7 @@ cmd_forget() {
     # each box's spill directory: --disk-dir's, else the fleet's RANK<r>_SPILL ({rank}: r; its ~/ is
     # that box's)
     dd=$(source "$RUN/settings" 2> /dev/null; sed -n 's/.*--disk-dir \([^ ]*\).*/\1/p' <<< "${EARGS:-}")
-    for r in 0 1 2 3; do
+    for ((r = 0; r < FLEET_WORLD; r++)); do
       d=$(fleet_rank "${dd:-$(fleet_get "RANK${r}_SPILL")}" "$r")
       [ -n "$d" ] || continue
       f="d=$d; rm -f \$d/rank[0-3].service.spill \$d/rank[0-3].service.index \$d/rank[0-3].service.index.new"

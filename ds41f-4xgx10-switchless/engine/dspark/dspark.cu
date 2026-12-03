@@ -22,10 +22,11 @@ using attn::pdl_wait;
 
 constexpr float kEps = 1e-20f;       // rms_norm_eps
 constexpr float kRouteScale = 1.5f;  // route_scale
-constexpr int kHcChunks = 40;        // hc_chunks(0, 20480): each rank's 10, gathered in rank order
-constexpr int kChunkBytes = 10 * kDraft * 25 * 4;
+constexpr int kHcChunks = 40;        // hc_chunks(0, 20480): each rank's 40/kRanks, gathered in rank order
+constexpr int kHcChunksRank = kHcChunks / kRanks;
+constexpr int kChunkBytes = kHcChunksRank * kDraft * 25 * 4;
 constexpr int kSplits = 3;           // sparse_attn CTAs per row: the window's 3 blocks of 64 keys
-constexpr int kMarkovCtas = kVocabRank / 64;  // 505 CTAs x 8 warps x 8 rows
+constexpr int kMarkovCtas = kVocabRank / 64;  // CTAs x 8 warps x 8 rows
 constexpr int kStreamBytes = kDraft * kHc * kDim * 2;
 constexpr int kTopKPad = dsk::kTopK;  // dsk::moe's picks per row
 
@@ -90,6 +91,18 @@ __global__ void __launch_bounds__(256) accept_prep_kernel(const uint16_t* mh, co
   const float sc = attn::fp8_block_scale(attn::warp_max(fabsf(v)));
   hq[(size_t)r * kMainK + c] = attn::fp8_code(v, sc);
   if ((threadIdx.x & 31) == 0) hs[(size_t)r * (kMainK / 32) + c / 32] = attn::f_to_ue8m0(sc);
+}
+
+// accept_prep for EXL3: copy main_hidden rows [0, count) (starting at *row0) into bf16 ex_mh (later rows: zeros)
+// and set *start = *pos0 + *count - 1.
+__global__ void __launch_bounds__(256) accept_prep_exl3_kernel(const uint16_t* mh, const int* count, const int* pos0,
+                                                               const int* row0, uint16_t* ex_mh, int* start) {
+  pdl_trigger();
+  pdl_wait();
+  const int r = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
+  const int n = *count, off = row0 ? *row0 : 0;
+  if (r == 0 && c == 0) *start = *pos0 + n - 1;
+  ex_mh[(size_t)r * kMainK + c] = r < n ? mh[(size_t)(r + off) * kMainK + c] : (uint16_t)0;
 }
 
 // draft, kernel 1: the block's input stream (row 0 the token at start + 1, rows 1-4 the noise token; each embedded
@@ -656,21 +669,42 @@ class StandinComm final : public Comm {
 
 struct Finder {
   std::initializer_list<const dsw::WeightFile*> files;
-  const void* get(const std::string& name, uint64_t bytes) const {
+  const dsw::DeviceTensor* find(const std::string& name) const {
     for (const dsw::WeightFile* f : files) {
       const dsw::DeviceTensor* t = f->find(name);
-      if (!t || !t->data) continue;
-      if (t->bytes != bytes) die("dspark: %s has %llu bytes, expected %llu", name.c_str(), (unsigned long long)t->bytes,
-                                 (unsigned long long)bytes);
-      return t->data;
+      if (t && t->data) return t;
     }
-    die("dspark: no loaded tensor %s", name.c_str());
+    return nullptr;
+  }
+  const dsw::DeviceTensor& need_t(const std::string& name) const {
+    const dsw::DeviceTensor* t = find(name);
+    if (!t) die("dspark: no loaded tensor %s", name.c_str());
+    return *t;
+  }
+  const void* get(const std::string& name, uint64_t bytes) const {
+    const dsw::DeviceTensor& t = need_t(name);
+    if (t.bytes != bytes) die("dspark: %s has %llu bytes, expected %llu", name.c_str(), (unsigned long long)t.bytes,
+                              (unsigned long long)bytes);
+    return t.data;
   }
   const uint8_t* u8(const std::string& n, uint64_t b) const { return static_cast<const uint8_t*>(get(n, b)); }
   const uint16_t* u16(const std::string& n, uint64_t elems) const {
     return static_cast<const uint16_t*>(get(n, elems * 2));
   }
+  const __half* f16(const std::string& n, uint64_t elems) const {
+    return static_cast<const __half*>(get(n, elems * 2));
+  }
   const float* f32(const std::string& n, uint64_t elems) const { return static_cast<const float*>(get(n, elems * 4)); }
+  Exl3Mat exl3(const std::string& base, int N, int K) const {
+    const dsw::DeviceTensor& tr = need_t(base + ".trellis");
+    if (tr.dtype != dsw::DType::EXL3 || tr.ndim != 3 || tr.shape[0] != K / 16 || tr.shape[1] != N / 16 ||
+        tr.shape[2] % 16 != 0)
+      die("dspark: %s.trellis bad shape/dtype (%s ndim=%d)", base.c_str(), dsw::dtype_name(tr.dtype), tr.ndim);
+    const int bpw = (int)(tr.shape[2] / 16);
+    const __half* suh = f16(base + ".suh", (uint64_t)K);
+    const __half* svh = f16(base + ".svh", (uint64_t)N);
+    return Exl3Mat{static_cast<const uint16_t*>(tr.data), suh, svh, N, K, bpw};
+  }
 };
 
 }  // namespace
@@ -678,39 +712,111 @@ struct Finder {
 Weights weights_from(std::initializer_list<const dsw::WeightFile*> files) {
   const Finder f{files};
   Weights w{};
+  w.is_exl3 = (f.find("head.trellis") != nullptr);
   for (int i = 0; i < kBlocks; ++i) {
     const std::string p = "mtp." + std::to_string(i) + ".";
     const std::string a = p + "attn.", e = p + "ffn.experts.", sh = p + "ffn.shared_experts.";
     BlockW& b = w.b[i];
-    b.wq_a = f.u8(a + "wq_a.weight", 320ull * kDim), b.wq_a_s = f.u8(a + "wq_a.scale", 10 * 160);
-    b.wkv = f.u8(a + "wkv.weight", 128ull * kDim), b.wkv_s = f.u8(a + "wkv.scale", 4 * 160);
-    b.wq_b = f.u8(a + "wq_b.weight", 8192ull * kQLora), b.wq_b_s = f.u8(a + "wq_b.scale", 256 * 40);
-    b.wo_a = f.u8(a + "wo_a.weight", 2048ull * 4096), b.wo_a_s = f.u8(a + "wo_a.scale", 64 * 128);
-    b.wo_b = f.u8(a + "wo_b.weight", 5120ull * 2048), b.wo_b_s = f.u8(a + "wo_b.scale", 160 * 64);
-    b.q_norm = f.u16(a + "q_norm.weight", kQLora), b.kv_norm = f.u16(a + "kv_norm.weight", 512);
+    if (w.is_exl3) {
+      b.ex_wqa = f.exl3(a + "wq_a", kQaPart, kDim);
+      b.ex_wkv = f.exl3(a + "wkv", kKvPart, kDim);
+      b.ex_wqb = f.exl3(a + "wq_b", kQ, kQLora);
+      {
+        const dsw::DeviceTensor& tr = f.need_t(a + "wo_a.trellis");
+        if (tr.dtype != dsw::DType::EXL3 || tr.ndim != 4 || tr.shape[0] != kOGroups || tr.shape[1] != kWoaK / 16 ||
+            tr.shape[2] != kOGroupRows / 16 || tr.shape[3] % 16 != 0)
+          die("dspark: %swo_a.trellis bad shape/dtype", a.c_str());
+        const int bpw = (int)(tr.shape[3] / 16);
+        const __half* suh = f.f16(a + "wo_a.suh", (uint64_t)kOGroups * kWoaK);
+        const __half* svh = f.f16(a + "wo_a.svh", (uint64_t)kOGroups * kOGroupRows);
+        const size_t tr_step = (size_t)(kWoaK / 16) * (kOGroupRows / 16) * (16 * bpw);
+        for (int g = 0; g < kOGroups; ++g)
+          b.ex_woa[g] = {static_cast<const uint16_t*>(tr.data) + (size_t)g * tr_step, suh + (size_t)g * kWoaK,
+                         svh + (size_t)g * kOGroupRows, kOGroupRows, kWoaK, bpw};
+      }
+      b.ex_wob = f.exl3(a + "wo_b", kDim, kOPart);
+      const dsw::DeviceTensor& t1 = f.need_t(e + "w1.trellis");
+      const dsw::DeviceTensor& t3 = f.need_t(e + "w3.trellis");
+      const dsw::DeviceTensor& t2 = f.need_t(e + "w2.trellis");
+      if (t1.dtype != dsw::DType::EXL3 || t1.ndim != 4 || t1.shape[0] != kExperts || t1.shape[1] != kDim / 16 ||
+          t1.shape[2] != kInterPart / 16 || t1.shape[3] % 16 != 0 || t3.dtype != dsw::DType::EXL3 ||
+          t3.shape[0] != t1.shape[0] || t3.shape[1] != t1.shape[1] || t3.shape[2] != t1.shape[2] ||
+          t3.shape[3] != t1.shape[3] || t2.dtype != dsw::DType::EXL3 || t2.shape[0] != kExperts ||
+          t2.shape[1] != kInterPart / 16 || t2.shape[2] != kDim / 16 || t2.shape[3] != t1.shape[3])
+        die("dspark: %s EXL3 routed experts bad shape/bpw", e.c_str());
+      b.ex_moe_bpw = (int)(t1.shape[3] / 16);
+      b.ex_moe = {static_cast<const uint16_t*>(t1.data),
+                  static_cast<const uint16_t*>(t3.data),
+                  static_cast<const uint16_t*>(t2.data),
+                  f.f16(e + "w1.suh", (uint64_t)kExperts * kDim),
+                  f.f16(e + "w1.svh", (uint64_t)kExperts * kInterPart),
+                  f.f16(e + "w3.suh", (uint64_t)kExperts * kDim),
+                  f.f16(e + "w3.svh", (uint64_t)kExperts * kInterPart),
+                  f.f16(e + "w2.suh", (uint64_t)kExperts * kInterPart),
+                  f.f16(e + "w2.svh", (uint64_t)kExperts * kDim)};
+      b.ex_sh1 = f.exl3(sh + "w1", kInterPart, kDim);
+      b.ex_sh3 = f.exl3(sh + "w3", kInterPart, kDim);
+      b.ex_sh2 = f.exl3(sh + "w2", kDim, kInterPart);
+    } else {
+      b.wq_a = f.u8(a + "wq_a.weight", (uint64_t)kQaPart * kDim);
+      b.wq_a_s = f.u8(a + "wq_a.scale", (uint64_t)(kQaPart / 32) * (kDim / 32));
+      b.wkv = f.u8(a + "wkv.weight", (uint64_t)kKvPart * kDim);
+      b.wkv_s = f.u8(a + "wkv.scale", (uint64_t)(kKvPart / 32) * (kDim / 32));
+      b.wq_b = f.u8(a + "wq_b.weight", (uint64_t)kQ * kQLora);
+      b.wq_b_s = f.u8(a + "wq_b.scale", (uint64_t)(kQ / 32) * (kQLora / 32));
+      b.wo_a = f.u8(a + "wo_a.weight", (uint64_t)kOPart * kWoaK);
+      b.wo_a_s = f.u8(a + "wo_a.scale", (uint64_t)(kOPart / 32) * (kWoaK / 32));
+      b.wo_b = f.u8(a + "wo_b.weight", (uint64_t)kDim * kOPart);
+      b.wo_b_s = f.u8(a + "wo_b.scale", (uint64_t)(kDim / 32) * (kOPart / 32));
+      const uint64_t up = (uint64_t)kExperts * kInterPart * (kDim / 2),
+                     up_s = (uint64_t)kExperts * kInterPart * (kDim / 32),
+                     dn = (uint64_t)kExperts * kDim * (kInterPart / 2),
+                     dn_s = (uint64_t)kExperts * kDim * (kInterPart / 32);
+      b.moe = {f.u8(e + "w1.weight", up),
+               f.u8(e + "w1.scale", up_s),
+               f.u8(e + "w3.weight", up),
+               f.u8(e + "w3.scale", up_s),
+               f.u8(e + "w2.weight", dn),
+               f.u8(e + "w2.scale", dn_s),
+               f.u8(sh + "w1.weight", (uint64_t)kInterPart * kDim),
+               f.u8(sh + "w1.scale", (uint64_t)(kInterPart / 32) * (kDim / 32)),
+               f.u8(sh + "w3.weight", (uint64_t)kInterPart * kDim),
+               f.u8(sh + "w3.scale", (uint64_t)(kInterPart / 32) * (kDim / 32)),
+               f.u8(sh + "w2.weight", (uint64_t)kDim * kInterPart),
+               f.u8(sh + "w2.scale", (uint64_t)(kDim / 32) * (kInterPart / 32))};
+    }
+    b.q_norm = f.u16(a + "q_norm.weight", kQLora), b.kv_norm = f.u16(a + "kv_norm.weight", kHead);
     b.attn_norm = f.u16(p + "attn_norm.weight", kDim), b.ffn_norm = f.u16(p + "ffn_norm.weight", kDim);
-    b.sink = f.f32(a + "attn_sink", 16);
-    b.attn_fn = f.f32(p + "hc_attn_fn", 24 * kDim), b.attn_base = f.f32(p + "hc_attn_base", 24);
+    b.sink = f.f32(a + "attn_sink", kHeads);
+    b.attn_fn = f.f32(p + "hc_attn_fn", 24ull * kHcPart), b.attn_base = f.f32(p + "hc_attn_base", 24);
     b.attn_scale = f.f32(p + "hc_attn_scale", 3);
-    b.ffn_fn = f.f32(p + "hc_ffn_fn", 24 * kDim), b.ffn_base = f.f32(p + "hc_ffn_base", 24);
+    b.ffn_fn = f.f32(p + "hc_ffn_fn", 24ull * kHcPart), b.ffn_base = f.f32(p + "hc_ffn_base", 24);
     b.ffn_scale = f.f32(p + "hc_ffn_scale", 3);
-    b.gate = f.u8(p + "ffn.gate.weight", 32ull * kDim * 2), b.gate_bias = f.f32(p + "ffn.gate.bias", kExperts);
-    const uint64_t up = 128ull * 576 * 2560, up_s = 128ull * 576 * 160, dn = 128ull * 5120 * 288,
-                   dn_s = 128ull * 5120 * 18;
-    b.moe = {f.u8(e + "w1.weight", up),           f.u8(e + "w1.scale", up_s),         f.u8(e + "w3.weight", up),
-             f.u8(e + "w3.scale", up_s),          f.u8(e + "w2.weight", dn),          f.u8(e + "w2.scale", dn_s),
-             f.u8(sh + "w1.weight", 576ull * kDim), f.u8(sh + "w1.scale", 18 * 160), f.u8(sh + "w3.weight", 576ull * kDim),
-             f.u8(sh + "w3.scale", 18 * 160),     f.u8(sh + "w2.weight", 576ull * kDim), f.u8(sh + "w2.scale", 160 * 18)};
+    const dsw::DeviceTensor& gt = f.need_t(p + "ffn.gate.weight");
+    if (gt.dtype == dsw::DType::F16) b.gate_f16 = f.f16(p + "ffn.gate.weight", (uint64_t)kGatePart * kDim);
+    else b.gate = f.u8(p + "ffn.gate.weight", (uint64_t)kGatePart * kDim * 2);
+    const dsw::DeviceTensor& gb = f.need_t(p + "ffn.gate.bias");
+    if (gb.dtype == dsw::DType::F16) b.gate_bias_f16 = f.f16(p + "ffn.gate.bias", kExperts);
+    else b.gate_bias = f.f32(p + "ffn.gate.bias", kExperts);
   }
-  w.main_proj = f.u8("mtp.0.main_proj.weight", 1280ull * kMainK);
-  w.main_proj_s = f.u8("mtp.0.main_proj.scale", 40 * 480);
+  if (w.is_exl3) {
+    w.ex_main_proj = f.exl3("mtp.0.main_proj", kMainOutPart, kMainK);
+    w.ex_head = f.exl3("head", kVocabRank, kDim);
+  } else {
+    w.main_proj = f.u8("mtp.0.main_proj.weight", (uint64_t)kMainOutPart * kMainK);
+    w.main_proj_s = f.u8("mtp.0.main_proj.scale", (uint64_t)(kMainOutPart / 32) * (kMainK / 32));
+    w.head = f.u8("head.weight", (uint64_t)kVocabRank * kDim * 2);
+  }
   w.main_norm = f.u16("mtp.0.main_norm.weight", kDim);
   w.norm = f.u16("mtp.2.norm.weight", kDim);
   w.embed = f.u16("embed.weight", (uint64_t)kVocab * kDim);
-  w.head = f.u8("head.weight", (uint64_t)kVocabRank * kDim * 2);
   w.markov_embed = f.u16("mtp.2.markov_head.embed.weight", (uint64_t)kVocab * kMarkov);
-  w.markov_head = f.u8("mtp.2.markov_head.head.weight", (uint64_t)kVocabRank * kMarkov * 2);
-  w.conf = f.u16("mtp.2.confidence_head.proj.weight", kDim + kMarkov);
+  const dsw::DeviceTensor& mh = f.need_t("mtp.2.markov_head.head.weight");
+  if (mh.dtype == dsw::DType::F16) w.markov_head_f16 = f.f16("mtp.2.markov_head.head.weight", (uint64_t)kVocabRank * kMarkov);
+  else w.markov_head = f.u8("mtp.2.markov_head.head.weight", (uint64_t)kVocabRank * kMarkov * 2);
+  const dsw::DeviceTensor& cf = f.need_t("mtp.2.confidence_head.proj.weight");
+  if (cf.dtype == dsw::DType::F16) w.conf_f16 = f.f16("mtp.2.confidence_head.proj.weight", kDim + kMarkov);
+  else w.conf = f.u16("mtp.2.confidence_head.proj.weight", kDim + kMarkov);
   return w;
 }
 
@@ -934,6 +1040,7 @@ struct Draft::Buf {
   void* arena = nullptr;
   // accept
   uint8_t *hq, *hs;
+  uint16_t* ex_mh;
   int* start;
   uint16_t *mp_r, *mp, *main_x, *mkv_r, *mkv;
   attn::Window ring[kBlocks];
@@ -943,9 +1050,12 @@ struct Draft::Buf {
   float *chunks_r, *chunks, *pre, *post, *comb;
   uint16_t *y, *qa_r, *kvp_r, *qa, *kvp, *qb, *o, *part, *sub, *hx, *hxn, *emb;
   uint8_t *xq, *xs, *qq, *qs, *oq, *os;
+  uint16_t *ex_qn, *ex_o_mid;
+  __half *ex_xh, *ex_sh_xh;
   float *so, *sml, *lg_r, *lg, *wts, *ymoe, *logits, *dl;
   int* idx;
   void* moe_ws;
+  void* ex_moe_ws;
   Cand *cta, *cand, *gcand;
   unsigned* counter;
   int* ids;
@@ -967,10 +1077,13 @@ struct Draft::Buf {
   float *bchunks_r, *bchunks, *bpre, *bpost, *bcomb;
   uint16_t *by, *bqa_r, *bkvp_r, *bqa, *bkvp, *bqb, *bo, *bpart, *bsub, *bhx, *bhxn, *bemb;
   uint8_t *bxq, *bxs, *bqq, *bqs, *boq, *bos;
-  float *bso, *bsml, *blg_r, *blg, *bwts, *bymoe, *blogits, *bdl;
+  uint16_t *bex_qn, *bex_o_mid, *bex_sh_up1, *bex_sh_up3;
+  __half *bex_xh, *bex_sh_xh;
+  float *bso, *bsml, *blg_r, *blg, *bwts, *bymoe, *bex_sh_out, *blogits, *bdl;
   int* bidx;
   void* bmoe_ws;
   void* bpws;  // wide64: moe_prefill's workspace (the wide pass)
+  void* bex_gemm_ws;
   Cand *bcta, *bcand, *bgcand;
   unsigned* bcounter;
 };
@@ -988,23 +1101,49 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
     off += bytes;
   };
   constexpr size_t R = kDraft, A = kMaxAcc;
+  const bool ex = w_.is_exl3;
   for (int pass = 0; pass < 2; ++pass) {
     off = 0;
-    take(b.hq, A * kMainK), take(b.hs, A * kMainK / 32), take(b.start, 4);
-    take(b.mp_r, A * 1280 * 2), take(b.mp, A * kDim * 2), take(b.main_x, A * kDim * 2);
-    take(b.mkv_r, kBlocks * A * 128 * 2), take(b.mkv, kBlocks * A * 512 * 2);
-    for (attn::Window& r : b.ring) take(r.kv, slots_ * attn::kRing * 512), take(r.sc, slots_ * attn::kRing * 16);
+    if (ex) {
+      take(b.ex_mh, A * kMainK * 2);
+      b.hq = b.hs = nullptr;
+    } else {
+      take(b.hq, A * kMainK), take(b.hs, A * kMainK / 32);
+      b.ex_mh = nullptr;
+    }
+    take(b.start, 4);
+    take(b.mp_r, A * kMainOutPart * 2), take(b.mp, A * kDim * 2), take(b.main_x, A * kDim * 2);
+    take(b.mkv_r, kBlocks * A * kKvPart * 2), take(b.mkv, kBlocks * A * kHead * 2);
+    for (attn::Window& r : b.ring) take(r.kv, slots_ * attn::kRing * kHead), take(r.sc, slots_ * attn::kRing * 16);
     take(b.pos, R * 4), take(b.lo, R * 4), take(b.hi, R * 4);
     take(b.xa, kStreamBytes), take(b.xb, kStreamBytes);
     take(b.chunks_r, kChunkBytes), take(b.chunks, kChunkBytes * kRanks);
     take(b.pre, R * 4 * 4), take(b.post, R * 4 * 4), take(b.comb, R * 16 * 4);
-    take(b.y, R * kDim * 2), take(b.xq, R * kDim), take(b.xs, R * kDim / 32);
-    take(b.qa_r, R * 320 * 2), take(b.kvp_r, R * 128 * 2), take(b.qa, R * kQLora * 2), take(b.kvp, R * 512 * 2);
-    take(b.qq, R * kQLora), take(b.qs, R * kQLora / 32), take(b.qb, R * 8192 * 2);
-    take(b.so, R * kSplits * 16 * 512 * 4), take(b.sml, R * kSplits * 16 * 2 * 4), take(b.o, R * 8192 * 2);
-    take(b.oq, R * 2048), take(b.os, R * 2048 / 32), take(b.part, R * kDim * 2), take(b.sub, R * kDim * 2);
-    take(b.lg_r, R * 32 * 4), take(b.lg, R * kExperts * 4), take(b.idx, R * kTopKPad * 4), take(b.wts, R * kTopKPad * 4);
-    take(b.ymoe, R * kDim * 4), take(b.moe_ws, dsk::moe_workspace_bytes());
+    take(b.y, R * kDim * 2);
+    if (!ex) { take(b.xq, R * kDim), take(b.xs, R * kDim / 32); } else { b.xq = b.xs = nullptr; }
+    take(b.qa_r, R * kQaPart * 2), take(b.kvp_r, R * kKvPart * 2), take(b.qa, R * kQLora * 2), take(b.kvp, R * kHead * 2);
+    if (!ex) { take(b.qq, R * kQLora), take(b.qs, R * kQLora / 32); } else { b.qq = b.qs = nullptr; }
+    take(b.qb, R * kQ * 2);
+    take(b.so, R * kSplits * kHeads * kHead * 4), take(b.sml, R * kSplits * kHeads * 2 * 4), take(b.o, R * kQ * 2);
+    if (!ex) { take(b.oq, R * kOPart), take(b.os, R * kOPart / 32); } else { b.oq = b.os = nullptr; }
+    take(b.part, R * kDim * 2), take(b.sub, R * kDim * 2);
+    take(b.lg_r, R * kGatePart * 4), take(b.lg, R * kExperts * 4), take(b.idx, R * kTopKPad * 4), take(b.wts, R * kTopKPad * 4);
+    take(b.ymoe, R * kDim * 4);
+    if (ex) {
+      take(b.ex_qn, R * kQLora * 2);
+      take(b.ex_o_mid, R * kOPart * 2);
+      const size_t xh_n = std::max({A * (size_t)kMainK, A * (size_t)kBlocks * kDim, R * (size_t)kOGroups * kWoaK,
+                                    R * (size_t)kDim * 2});
+      take(b.ex_xh, xh_n * sizeof(__half));
+      take(b.ex_sh_xh, R * (2 * kDim + kInterPart) * sizeof(__half));
+      take(b.ex_moe_ws, dsk::moe_exl3_workspace_bytes(kDim, kInterPart));
+      b.moe_ws = nullptr;
+    } else {
+      take(b.moe_ws, dsk::moe_workspace_bytes());
+      b.ex_qn = b.ex_o_mid = nullptr;
+      b.ex_xh = b.ex_sh_xh = nullptr;
+      b.ex_moe_ws = nullptr;
+    }
     take(b.hx, R * kDim * 2), take(b.hxn, R * kDim * 2), take(b.logits, R * kVocabRank * 4), take(b.dl, R * kVocabRank * 4);
     take(b.emb, R * kMarkov * 2), take(b.cta, kMarkovCtas * sizeof(Cand)), take(b.cand, 8 * sizeof(Cand));
     take(b.gcand, 8 * sizeof(Cand)), take(b.counter, 4), take(b.ids, 8 * 4), take(b.conf, 16 * 4);
@@ -1083,22 +1222,50 @@ void Draft::accept(const uint16_t* mh, const int* count, const int* pos0, cudaSt
   dsk::GemvCfg c8{1, 1, 16}, c8k{1, 1, 8};
   c8.tiled = c8k.tiled = true;
   tap(taps.main_hidden, mh, (size_t)kMaxAcc * kMainK * 2, s);
-  launch(accept_prep_kernel, dim3(kMainK / 256, kMaxAcc), dim3(256), 0, s, true, mh, count, pos0, row0, b.hq, b.hs,
-         start_out ? start_out : b.start);
-  dsk::gemv_fp8(b.hq, b.hs, kMaxAcc, w_.main_proj, w_.main_proj_s, kDim / kRanks, kMainK, bf(b.mp_r), c8, s);
-  const GatherSeg g{b.mp_r, 1280 * 2, b.mp, kDim * 2, 1280 * 2, kMaxAcc};
+  if (w_.is_exl3) {
+    launch(accept_prep_exl3_kernel, dim3(kMainK / 256, kMaxAcc), dim3(256), 0, s, true, mh, count, pos0, row0,
+           b.ex_mh, start_out ? start_out : b.start);
+    dsk::gemv_exl3(bf(b.ex_mh), kMaxAcc, w_.ex_main_proj.trellis, w_.ex_main_proj.suh, w_.ex_main_proj.svh,
+                   kMainOutPart, kMainK, w_.ex_main_proj.bpw, nullptr, bf(b.mp_r), b.ex_xh, s);
+  } else {
+    launch(accept_prep_kernel, dim3(kMainK / 256, kMaxAcc), dim3(256), 0, s, true, mh, count, pos0, row0, b.hq, b.hs,
+           start_out ? start_out : b.start);
+    dsk::gemv_fp8(b.hq, b.hs, kMaxAcc, w_.main_proj, w_.main_proj_s, kMainOutPart, kMainK, bf(b.mp_r), c8, s);
+  }
+  const GatherSeg g{b.mp_r, kMainOutPart * 2, b.mp, kDim * 2, kMainOutPart * 2, kMaxAcc};
   comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of main_proj's outputs
   dsk::Fp8Seg seg[kBlocks];
   GatherSeg gk[kBlocks];
   attn::KvSets sets;
   sets.n = kBlocks;
   for (int i = 0; i < kBlocks; ++i) {
-    uint16_t *part = b.mkv_r + (size_t)i * kMaxAcc * 128, *full = b.mkv + (size_t)i * kMaxAcc * 512;
-    seg[i] = {w_.b[i].wkv, w_.b[i].wkv_s, bf(part), 128};
-    gk[i] = {part, 128 * 2, full, 512 * 2, 128 * 2, kMaxAcc};
+    uint16_t *part = b.mkv_r + (size_t)i * kMaxAcc * kKvPart, *full = b.mkv + (size_t)i * kMaxAcc * kHead;
+    seg[i] = {w_.b[i].wkv, w_.b[i].wkv_s, bf(part), kKvPart};
+    gk[i] = {part, kKvPart * 2, full, kHead * 2, kKvPart * 2, kMaxAcc};
     sets.s[i] = {full, w_.b[i].kv_norm, win(i, slot)};
   }
-  dsk::gemv_fp8_norm(bf(b.mp), bf(w_.main_norm), kEps, kMaxAcc, seg, kBlocks, kDim, c8k, s, bf(b.main_x));
+  if (w_.is_exl3) {
+    dsk::rmsnorm(bf(b.mp), bf(w_.main_norm), kMaxAcc, kDim, kEps, bf(b.main_x), nullptr, nullptr, s);
+    const bool same_bpw = (w_.b[0].ex_wkv.bpw == w_.b[1].ex_wkv.bpw && w_.b[0].ex_wkv.bpw == w_.b[2].ex_wkv.bpw);
+    if (same_bpw) {
+      dsk::Exl3GemvGroup grp[kBlocks]{};
+      for (int i = 0; i < kBlocks; ++i) {
+        uint16_t* part = b.mkv_r + (size_t)i * kMaxAcc * kKvPart;
+        const Exl3Mat& wk = w_.b[i].ex_wkv;
+        grp[i] = {bf(b.main_x), wk.trellis, wk.suh, wk.svh, nullptr, bf(part)};
+      }
+      dsk::gemv_exl3_grouped(grp, kBlocks, kMaxAcc, kKvPart, kDim, w_.b[0].ex_wkv.bpw, b.ex_xh, s);
+    } else {
+      for (int i = 0; i < kBlocks; ++i) {
+        uint16_t* part = b.mkv_r + (size_t)i * kMaxAcc * kKvPart;
+        const Exl3Mat& wk = w_.b[i].ex_wkv;
+        dsk::gemv_exl3(bf(b.main_x), kMaxAcc, wk.trellis, wk.suh, wk.svh, kKvPart, kDim, wk.bpw, nullptr, bf(part),
+                       b.ex_xh, s);
+      }
+    }
+  } else {
+    dsk::gemv_fp8_norm(bf(b.mp), bf(w_.main_norm), kEps, kMaxAcc, seg, kBlocks, kDim, c8k, s, bf(b.main_x));
+  }
   tap(taps.main_x, b.main_x, (size_t)kMaxAcc * kDim * 2, s);
   comm_->all_gather(gk, kBlocks, s);  // COLLECTIVE: all-gather of the 3 blocks' wkv(main_x)
   attn::kv_write_sets(sets, kMaxAcc, count, pos0, table_, true, s);
@@ -1111,11 +1278,11 @@ void Draft::mix(const uint16_t* x, const float* fn, const float* fn_all, const f
                 const uint16_t* norm, cudaStream_t s) {
   Buf& b = *b_;
   const int nd = nd_cur_ ? nd_cur_ : draft_rows();
-  const size_t chunk_bytes = (size_t)10 * nd * 25 * 4;  // this rank's 10 chunks of the rows
+  const size_t chunk_bytes = (size_t)kHcChunksRank * nd * 25 * 4;
   if (fn_all) {
     attn::hc_project(x, nd, fn_all, 0, kHc * kDim, b.chunks, true, s, 0);
   } else {
-    attn::hc_project(x, nd, fn, kDim * rank_, kDim * (rank_ + 1), b.chunks_r, true, s, kDim);
+    attn::hc_project(x, nd, fn, kHcPart * rank_, kHcPart * (rank_ + 1), b.chunks_r, true, s, kHcPart);
     const GatherSeg g{b.chunks_r, chunk_bytes, b.chunks, chunk_bytes, chunk_bytes, 1};
     comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of the hc projection chunks (40 in rank order)
   }
@@ -1136,11 +1303,18 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
   dsk::MoeCfg mc{};
   mc.down = 4;
   const size_t rows_bytes = (size_t)nd * kDim * 2;
+  auto ex_tb = [](const Exl3Mat& m) -> size_t { return (size_t)m.K * m.N * m.bpw / 8; };
   // the pass's prefetch sites (Comm::prefetch; nothing unless DSGB10_L2PF names "d:" budgets)
   auto pf_attn = [&](int site, const BlockW& w) {  // a block's attention weights, in the order it reads them
-    const void* const p[4] = {w.wq_a, w.wkv, w.wq_b, w.wo_a};
-    const size_t n[4] = {(size_t)320 * kDim, (size_t)128 * kDim, (size_t)8192 * kQLora, (size_t)2048 * 4096};
-    comm_->prefetch(site, p, n, 4, s);
+    if (w_.is_exl3) {
+      const void* const p[4] = {w.ex_wqa.trellis, w.ex_wkv.trellis, w.ex_wqb.trellis, w.ex_woa[0].trellis};
+      const size_t n[4] = {ex_tb(w.ex_wqa), ex_tb(w.ex_wkv), ex_tb(w.ex_wqb), ex_tb(w.ex_woa[0]) * kOGroups};
+      comm_->prefetch(site, p, n, 4, s);
+    } else {
+      const void* const p[4] = {w.wq_a, w.wkv, w.wq_b, w.wo_a};
+      const size_t n[4] = {(size_t)kQaPart * kDim, (size_t)kKvPart * kDim, (size_t)kQ * kQLora, (size_t)kOPart * kWoaK};
+      comm_->prefetch(site, p, n, 4, s);
+    }
   };
   pf_attn(0, w_.b[0]);
   launch(draft_prep_kernel, dim3(nd), dim3(kDim / 8), 0, s, true, token, (const int*)b.start, w_.embed, b.xa,
@@ -1153,28 +1327,72 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
     mix(b.xa, w.attn_fn, w.attn_fn_all, w.attn_scale, w.attn_base, w.attn_norm, s);
     tap_mix(taps.mix[i][0], b.pre, b.post, b.comb, s);
     tap(taps.attn_in[i], b.y, rows_bytes, s);
-    const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.qa_r), 320}, {w.wkv, w.wkv_s, bf(b.kvp_r), 128}};
-    dsk::gemv_fp8_multi(b.xq, b.xs, nd, seg, 2, kDim, c8k, s);
-    const GatherSeg g[2] = {{b.qa_r, 320 * 2, b.qa, kQLora * 2, 320 * 2, nd},
-                            {b.kvp_r, 128 * 2, b.kvp, 512 * 2, 128 * 2, nd}};
+    if (w_.is_exl3) {
+      dsk::gemv_exl3(bf(b.y), nd, w.ex_wqa.trellis, w.ex_wqa.suh, w.ex_wqa.svh, kQaPart, kDim, w.ex_wqa.bpw,
+                     nullptr, bf(b.qa_r), b.ex_xh, s);
+      dsk::gemv_exl3(bf(b.y), nd, w.ex_wkv.trellis, w.ex_wkv.suh, w.ex_wkv.svh, kKvPart, kDim, w.ex_wkv.bpw,
+                     nullptr, bf(b.kvp_r), b.ex_xh, s);
+    } else {
+      const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.qa_r), kQaPart}, {w.wkv, w.wkv_s, bf(b.kvp_r), kKvPart}};
+      dsk::gemv_fp8_multi(b.xq, b.xs, nd, seg, 2, kDim, c8k, s);
+    }
+    const GatherSeg g[2] = {{b.qa_r, kQaPart * 2, b.qa, kQLora * 2, kQaPart * 2, nd},
+                            {b.kvp_r, kKvPart * 2, b.kvp, kHead * 2, kKvPart * 2, nd}};
     comm_->all_gather(g, 2, s);  // COLLECTIVE: all-gather of wq_a's and wkv's outputs
     tap(taps.qa[i], b.qa, (size_t)nd * kQLora * 2, s);
-    attn::DecodePrep a;
-    a.pos = b.pos, a.table = table_, a.qa = b.qa, a.q_norm = w.q_norm, a.qq = b.qq, a.qs = b.qs;
-    a.kv_pre = b.kvp, a.kv_norm = w.kv_norm, a.win = win(i, slot);
-    attn::decode_prep(a, nd, true, s);
-    dsk::gemv_fp8(b.qq, b.qs, nd, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.qb), cqb, s);
-    tap(taps.q_pre[i], b.qb, (size_t)nd * 8192 * 2, s);
+    if (w_.is_exl3) {
+      attn::kv_write(b.kvp, w.kv_norm, b.pos, table_, win(i, slot), nullptr, nd, s);
+      dsk::rmsnorm(bf(b.qa), bf(w.q_norm), nd, kQLora, kEps, bf(b.ex_qn), nullptr, nullptr, s);
+      dsk::gemv_exl3(bf(b.ex_qn), nd, w.ex_wqb.trellis, w.ex_wqb.suh, w.ex_wqb.svh, kQ, kQLora, w.ex_wqb.bpw,
+                     nullptr, bf(b.qb), b.ex_xh, s);
+    } else {
+      attn::DecodePrep a;
+      a.pos = b.pos, a.table = table_, a.qa = b.qa, a.q_norm = w.q_norm, a.qq = b.qq, a.qs = b.qs;
+      a.kv_pre = b.kvp, a.kv_norm = w.kv_norm, a.win = win(i, slot);
+      attn::decode_prep(a, nd, true, s);
+      dsk::gemv_fp8(b.qq, b.qs, nd, w.wq_b, w.wq_b_s, kQ, kQLora, bf(b.qb), cqb, s);
+    }
+    tap(taps.q_pre[i], b.qb, (size_t)nd * kQ * 2, s);
     attn::sparse_attn(b.qb, b.pos, {b.lo, b.hi}, nd, table_, win(i, slot), attn::Compressed{}, nullptr, 0, w.sink,
                       b.o, kSplits, {b.so, b.sml, kSplits}, s, true);
-    tap(taps.attn_o[i], b.o, (size_t)nd * 8192 * 2, s);
-    dsk::gemv_woa(bf(b.o), nd, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s, b.oq, b.os);
-    dsk::gemv_fp8(b.oq, b.os, nd, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.part), cob, s);
+    tap(taps.attn_o[i], b.o, (size_t)nd * kQ * 2, s);
+    if (w_.is_exl3) {
+      bool same_bpw = true;
+      for (int gi = 1; gi < kOGroups; ++gi)
+        if (w.ex_woa[gi].bpw != w.ex_woa[0].bpw) same_bpw = false;
+      if (same_bpw && kOGroups <= 4) {
+        dsk::Exl3GemvGroup grp[4]{};
+        for (int gi = 0; gi < kOGroups; ++gi) {
+          const Exl3Mat& wa = w.ex_woa[gi];
+          grp[gi] = {bf(b.o) + (size_t)gi * kWoaK, wa.trellis, wa.suh, wa.svh, nullptr,
+                     bf(b.ex_o_mid) + (size_t)gi * kOGroupRows};
+        }
+        dsk::gemv_exl3_grouped(grp, kOGroups, nd, kOGroupRows, kWoaK, w.ex_woa[0].bpw, b.ex_xh, s, kQ, kOPart);
+      } else {
+        for (int gi = 0; gi < kOGroups; ++gi) {
+          const Exl3Mat& wa = w.ex_woa[gi];
+          dsk::gemv_exl3(bf(b.o) + (size_t)gi * kWoaK, nd, wa.trellis, wa.suh, wa.svh, kOGroupRows, kWoaK, wa.bpw,
+                         nullptr, bf(b.ex_o_mid) + (size_t)gi * kOGroupRows, b.ex_xh, s, kQ, kOPart);
+        }
+      }
+      dsk::gemv_exl3(bf(b.ex_o_mid), nd, w.ex_wob.trellis, w.ex_wob.suh, w.ex_wob.svh, kDim, kOPart, w.ex_wob.bpw,
+                     nullptr, bf(b.part), b.ex_xh, s);
+    } else {
+      dsk::gemv_woa(bf(b.o), nd, w.wo_a, w.wo_a_s, kOPart, kWoaK, kOGroupRows, nullptr, cw, false, s, b.oq, b.os);
+      dsk::gemv_fp8(b.oq, b.os, nd, w.wo_b, w.wo_b_s, kDim, kOPart, bf(b.part), cob, s);
+    }
     {  // draft-pass prefetch site 1: the router rows and the shared expert, under the all-reduce and the FFN's mHC front
-      const void* const p[4] = {w.gate_all, w.moe.sh_w1, w.moe.sh_w3, w.moe.sh_w2};
-      const size_t n[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, (size_t)576 * kDim, (size_t)576 * kDim,
-                           (size_t)kDim * 576};
-      comm_->prefetch(1, p, n, 4, s);
+      if (w_.is_exl3) {
+        const void* const p[4] = {w.gate_all, w.ex_sh1.trellis, w.ex_sh3.trellis, w.ex_sh2.trellis};
+        const size_t n[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, ex_tb(w.ex_sh1), ex_tb(w.ex_sh3),
+                             ex_tb(w.ex_sh2)};
+        comm_->prefetch(1, p, n, 4, s);
+      } else {
+        const void* const p[4] = {w.gate_all, w.moe.sh_w1, w.moe.sh_w3, w.moe.sh_w2};
+        const size_t n[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, (size_t)kInterPart * kDim,
+                             (size_t)kInterPart * kDim, (size_t)kDim * kInterPart};
+        comm_->prefetch(1, p, n, 4, s);
+      }
     }
     comm_->all_reduce(b.part, false, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
     tap(taps.attn_out[i], b.sub, rows_bytes, s);
@@ -1189,21 +1407,35 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
     if (w.gate_all) {
       dsk::gemv_bf16(bf(b.y), nd, w.gate_all, kExperts, kDim, b.lg, nullptr, cg, false, s);
     } else {
-      dsk::gemv_bf16(bf(b.y), nd, w.gate, 32, kDim, b.lg_r, nullptr, cg, false, s);
-      const GatherSeg gl{b.lg_r, 32 * 4, b.lg, kExperts * 4, 32 * 4, nd};
+      dsk::gemv_bf16(bf(b.y), nd, w.gate, kGatePart, kDim, b.lg_r, nullptr, cg, false, s);
+      const GatherSeg gl{b.lg_r, kGatePart * 4, b.lg, kExperts * 4, kGatePart * 4, nd};
       comm_->all_gather(&gl, 1, s);  // COLLECTIVE: all-gather of the router logits
     }
     launch(router3_kernel<false>, dim3(1), dim3(32 * nd), 0, s, true, (const float*)b.lg, w.gate_bias, b.idx,
-           b.wts, false);
+           b.wts, w_.is_exl3);
     tap(taps.route_idx[i], b.idx, nd * kTopKPad * 4, s);
     tap(taps.route_w[i], b.wts, nd * kTopKPad * 4, s);
-    dsk::moe(b.xq, b.xs, nd, b.idx, b.wts, w.moe, b.moe_ws, b.ymoe, mc, s);
+    if (w_.is_exl3) {
+      dsk::moe_exl3(bf(b.y), nd, b.idx, b.wts, w.ex_moe, kDim, kInterPart, w.ex_moe_bpw, b.ex_moe_ws, b.ymoe, s);
+      dsk::gemv_exl3_shared_ffn(bf(b.y), nd, w.ex_sh1.trellis, w.ex_sh1.suh, w.ex_sh1.svh, w.ex_sh1.bpw,
+                                w.ex_sh3.trellis, w.ex_sh3.suh, w.ex_sh3.svh, w.ex_sh3.bpw,
+                                w.ex_sh2.trellis, w.ex_sh2.suh, w.ex_sh2.svh, w.ex_sh2.bpw,
+                                kDim, kInterPart, b.ex_sh_xh, b.ymoe, s, /*add_to_y=*/true);
+    } else {
+      dsk::moe(b.xq, b.xs, nd, b.idx, b.wts, w.moe, b.moe_ws, b.ymoe, mc, s);
+    }
     if (i + 1 < kBlocks) {  // draft-pass prefetch site 2: the next block's attention weights, under the all-reduce and its mHC front
       pf_attn(2, w_.b[i + 1]);
     } else {  // draft-pass prefetch site 3: the head the pass reads (the same choice as below)
-      const void* const p[1] = {w_.head4 ? w_.head4 : w_.head8 ? w_.head8 : w_.head_coded ? w_.head_coded : w_.head};
-      const size_t n[1] = {w_.head4 ? (size_t)vrows_ * kDim / 2 : w_.head8 ? (size_t)vrows_ * kDim : (size_t)8 << 20};
-      comm_->prefetch(3, p, n, 1, s);
+      if (w_.is_exl3) {
+        const void* const p[1] = {w_.ex_head.trellis};
+        const size_t n[1] = {ex_tb(w_.ex_head)};
+        comm_->prefetch(3, p, n, 1, s);
+      } else {
+        const void* const p[1] = {w_.head4 ? w_.head4 : w_.head8 ? w_.head8 : w_.head_coded ? w_.head_coded : w_.head};
+        const size_t n[1] = {w_.head4 ? (size_t)vrows_ * kDim / 2 : w_.head8 ? (size_t)vrows_ * kDim : (size_t)8 << 20};
+        comm_->prefetch(3, p, n, 1, s);
+      }
     }
     comm_->all_reduce(b.ymoe, true, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
     tap(taps.ffn_out[i], b.sub, rows_bytes, s);
@@ -1216,7 +1448,10 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
   attn::hc_pre(b.xa, b.pre, nd, w_.norm, b.hxn, b.hx, s, true);
   tap(taps.head_x, b.hx, rows_bytes, s);
   tap(taps.head_xn, b.hxn, rows_bytes, s);
-  if (w_.head4)  // ch8's wk: the FP8 kernel's sums, on the MXFP4 values
+  if (w_.is_exl3)
+    dsk::gemv_exl3(bf(b.hxn), nd, w_.ex_head.trellis, w_.ex_head.suh, w_.ex_head.svh, vrows_, kDim, w_.ex_head.bpw,
+                   b.logits, nullptr, b.ex_xh, s);
+  else if (w_.head4)  // ch8's wk: the FP8 kernel's sums, on the MXFP4 values
     dsk::gemv_fp4w_f32(bf(b.hxn), nd, w_.head4, w_.head4_s, vrows_, kDim, b.logits, ch8, s);
   else if (w_.head8)
     dsk::gemv_fp8w_f32(bf(b.hxn), nd, w_.head8, w_.head8_s, vrows_, kDim, b.logits, ch8, s);
@@ -1299,24 +1534,50 @@ void Draft::enable_batch() {
   };
   // wide64: sized for the one-pass drafter's kWideRows rows of kWideEnts entries; C: a pass's candidates [kDraft][16]
   constexpr size_t R = kWideRows, E = kWideEnts, C = kDraft * kCandStride;
+  const bool ex = w_.is_exl3;
   for (int pass = 0; pass < 2; ++pass) {
     off = 0;
     take(b.bstart, kMaxEnts * 4), take(b.bids, kMaxEnts * 8 * 4), take(b.bconf, kMaxEnts * 16 * 4);
     take(b.bpos, R * 4), take(b.blo, R * 4), take(b.bhi, R * 4);
     take(b.bxa, R * kHc * kDim * 2), take(b.bxb, R * kHc * kDim * 2);
-    take(b.bchunks_r, 10 * R * 25 * 4), take(b.bchunks, kHcChunks * R * 25 * 4);
+    take(b.bchunks_r, kHcChunksRank * R * 25 * 4), take(b.bchunks, kHcChunks * R * 25 * 4);
     take(b.bpre, R * 4 * 4), take(b.bpost, R * 4 * 4), take(b.bcomb, R * 16 * 4);
-    take(b.by, R * kDim * 2), take(b.bxq, R * kDim), take(b.bxs, R * kDim / 32);
-    take(b.bqa_r, R * 320 * 2), take(b.bkvp_r, R * 128 * 2), take(b.bqa, R * kQLora * 2), take(b.bkvp, R * 512 * 2);
-    take(b.bqq, R * kQLora), take(b.bqs, R * kQLora / 32), take(b.bqb, R * 8192 * 2);
-    take(b.bso, R * kSplits * 16 * 512 * 4), take(b.bsml, R * kSplits * 16 * 2 * 4), take(b.bo, R * 8192 * 2);
-    take(b.boq, R * 2048), take(b.bos, R * 2048 / 32), take(b.bpart, R * kDim * 2), take(b.bsub, R * kDim * 2);
-    take(b.blg_r, R * 32 * 4), take(b.blg, R * kExperts * 4), take(b.bidx, R * kTopKPad * 4), take(b.bwts, R * kTopKPad * 4);
-    take(b.bymoe, R * kDim * 4), take(b.bmoe_ws, dsk::moe_workspace_bytes());
+    take(b.by, R * kDim * 2);
+    if (!ex) { take(b.bxq, R * kDim), take(b.bxs, R * kDim / 32); } else { b.bxq = b.bxs = nullptr; }
+    take(b.bqa_r, R * kQaPart * 2), take(b.bkvp_r, R * kKvPart * 2), take(b.bqa, R * kQLora * 2), take(b.bkvp, R * kHead * 2);
+    if (!ex) { take(b.bqq, R * kQLora), take(b.bqs, R * kQLora / 32); } else { b.bqq = b.bqs = nullptr; }
+    take(b.bqb, R * kQ * 2);
+    take(b.bso, R * kSplits * kHeads * kHead * 4), take(b.bsml, R * kSplits * kHeads * 2 * 4), take(b.bo, R * kQ * 2);
+    if (!ex) { take(b.boq, R * kOPart), take(b.bos, R * kOPart / 32); } else { b.boq = b.bos = nullptr; }
+    take(b.bpart, R * kDim * 2), take(b.bsub, R * kDim * 2);
+    take(b.blg_r, R * kGatePart * 4), take(b.blg, R * kExperts * 4), take(b.bidx, R * kTopKPad * 4), take(b.bwts, R * kTopKPad * 4);
+    take(b.bymoe, R * kDim * 4);
+    if (ex) {
+      take(b.bex_qn, R * kQLora * 2);
+      take(b.bex_o_mid, R * kOPart * 2);
+      take(b.bex_sh_up1, R * kInterPart * 2);
+      take(b.bex_sh_up3, R * kInterPart * 2);
+      take(b.bex_sh_out, R * kDim * 4);
+      const size_t xh_n = (size_t)16 * std::max({(size_t)kOGroups * kWoaK, (size_t)kDim * 2});
+      take(b.bex_xh, xh_n * sizeof(__half));
+      take(b.bex_sh_xh, (size_t)16 * (2 * kDim + kInterPart) * sizeof(__half));
+      const size_t gws = std::max({dsk::moe_exl3_prefill_workspace_bytes(kWideRows, kExperts, kDim, kInterPart),
+                                   dsk::gemm_exl3_p_workspace_bytes(kWideRows, kVocabRank, kDim),
+                                   dsk::gemm_exl3_p_workspace_bytes(kWideRows, kQ, kQLora),
+                                   dsk::gemm_exl3_p_workspace_bytes(kWideRows, kDim, kOPart)});
+      take(b.bex_gemm_ws, gws);
+      b.bmoe_ws = b.bpws = nullptr;
+    } else {
+      take(b.bmoe_ws, dsk::moe_workspace_bytes());
+      take(b.bpws, dsk::moe_prefill_workspace_bytes(kWideRows, kExperts));
+      b.bex_qn = b.bex_o_mid = b.bex_sh_up1 = b.bex_sh_up3 = nullptr;
+      b.bex_xh = b.bex_sh_xh = nullptr;
+      b.bex_sh_out = nullptr;
+      b.bex_gemm_ws = nullptr;
+    }
     take(b.bhx, R * kDim * 2), take(b.bhxn, R * kDim * 2), take(b.blogits, R * kVocabRank * 4), take(b.bdl, R * kVocabRank * 4);
     take(b.bemb, R * kMarkov * 2), take(b.bcta, E * kMarkovCtas * sizeof(Cand)), take(b.bcand, C * sizeof(Cand));
     take(b.bgcand, C * sizeof(Cand)), take(b.bcounter, E * 4);
-    take(b.bpws, dsk::moe_prefill_workspace_bytes(kWideRows, kExperts));
     if (pass == 0) {
       CUDA_CHECK(cudaMalloc(&b.batch_arena, off));
       CUDA_CHECK(cudaMemset(b.batch_arena, 0, off));
@@ -1344,8 +1605,8 @@ void Draft::bmix(const uint16_t* x, int rows, const float* fn, const float* fn_a
   if (fn_all) {
     attn::hc_project(x, rows, fn_all, 0, kHc * kDim, b.bchunks, true, s, 0);
   } else {
-    attn::hc_project(x, rows, fn, kDim * rank_, kDim * (rank_ + 1), b.bchunks_r, true, s, kDim);
-    const size_t bytes = (size_t)10 * rows * 25 * 4;  // this rank's 10 chunks of the rows
+    attn::hc_project(x, rows, fn, kHcPart * rank_, kHcPart * (rank_ + 1), b.bchunks_r, true, s, kHcPart);
+    const size_t bytes = (size_t)kHcChunksRank * rows * 25 * 4;
     const GatherSeg g{b.bchunks_r, bytes, b.bchunks, bytes, bytes, 1};
     comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of the hc projection chunks (40 in rank order)
   }
@@ -1362,7 +1623,7 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
   const int ndb = draft_rows_batch();
   const int R = ndb * p.n;
   // draft()'s configs: the same k order, split-K slices and folds per output
-  dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8}, ch{2, 1, 16}, ch8{2, 1, 8};
+  dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8};
   c8k.tiled = cqb.tiled = cob.tiled = true;
   dsk::MoeCfg mc{};
   mc.down = 4;
@@ -1372,20 +1633,57 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     const BlockW& w = w_.b[i];
     // ---- attention sublayer: each row's SWA over its own window's last 128 main positions and its block
     bmix(b.bxa, R, w.attn_fn, w.attn_fn_all, w.attn_scale, w.attn_base, w.attn_norm, s);
-    const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r), 320}, {w.wkv, w.wkv_s, bf(b.bkvp_r), 128}};
-    dsk::gemv_fp8_multi(b.bxq, b.bxs, R, seg, 2, kDim, c8k, s);
-    const GatherSeg g[2] = {{b.bqa_r, 320 * 2, b.bqa, kQLora * 2, 320 * 2, R},
-                            {b.bkvp_r, 128 * 2, b.bkvp, 512 * 2, 128 * 2, R}};
+    if (w_.is_exl3) {
+      dsk::gemv_exl3(bf(b.by), R, w.ex_wqa.trellis, w.ex_wqa.suh, w.ex_wqa.svh, kQaPart, kDim, w.ex_wqa.bpw,
+                     nullptr, bf(b.bqa_r), b.bex_xh, s);
+      dsk::gemv_exl3(bf(b.by), R, w.ex_wkv.trellis, w.ex_wkv.suh, w.ex_wkv.svh, kKvPart, kDim, w.ex_wkv.bpw,
+                     nullptr, bf(b.bkvp_r), b.bex_xh, s);
+    } else {
+      const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r), kQaPart}, {w.wkv, w.wkv_s, bf(b.bkvp_r), kKvPart}};
+      dsk::gemv_fp8_multi(b.bxq, b.bxs, R, seg, 2, kDim, c8k, s);
+    }
+    const GatherSeg g[2] = {{b.bqa_r, kQaPart * 2, b.bqa, kQLora * 2, kQaPart * 2, R},
+                            {b.bkvp_r, kKvPart * 2, b.bkvp, kHead * 2, kKvPart * 2, R}};
     comm_->all_gather(g, 2, s);  // COLLECTIVE: all-gather of wq_a's and wkv's outputs
-    attn::DecodePrep a;
-    a.pos = b.bpos, a.table = table_, a.qa = b.bqa, a.q_norm = w.q_norm, a.qq = b.bqq, a.qs = b.bqs;
-    a.kv_pre = b.bkvp, a.kv_norm = w.kv_norm, a.win = win(i, p.slot);
-    attn::decode_prep(a, R, true, s);
-    dsk::gemv_fp8(b.bqq, b.bqs, R, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb), cqb, s);
+    if (w_.is_exl3) {
+      attn::kv_write(b.bkvp, w.kv_norm, b.bpos, table_, win(i, p.slot), nullptr, R, s);
+      dsk::rmsnorm(bf(b.bqa), bf(w.q_norm), R, kQLora, kEps, bf(b.bex_qn), nullptr, nullptr, s);
+      dsk::gemv_exl3(bf(b.bex_qn), R, w.ex_wqb.trellis, w.ex_wqb.suh, w.ex_wqb.svh, kQ, kQLora, w.ex_wqb.bpw,
+                     nullptr, bf(b.bqb), b.bex_xh, s);
+    } else {
+      attn::DecodePrep a;
+      a.pos = b.bpos, a.table = table_, a.qa = b.bqa, a.q_norm = w.q_norm, a.qq = b.bqq, a.qs = b.bqs;
+      a.kv_pre = b.bkvp, a.kv_norm = w.kv_norm, a.win = win(i, p.slot);
+      attn::decode_prep(a, R, true, s);
+      dsk::gemv_fp8(b.bqq, b.bqs, R, w.wq_b, w.wq_b_s, kQ, kQLora, bf(b.bqb), cqb, s);
+    }
     attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
                       b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
-    dsk::gemv_woa(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s, b.boq, b.bos);
-    dsk::gemv_fp8(b.boq, b.bos, R, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.bpart), cob, s);
+    if (w_.is_exl3) {
+      bool same_bpw = true;
+      for (int gi = 1; gi < kOGroups; ++gi)
+        if (w.ex_woa[gi].bpw != w.ex_woa[0].bpw) same_bpw = false;
+      if (same_bpw && kOGroups <= 4) {
+        dsk::Exl3GemvGroup grp[4]{};
+        for (int gi = 0; gi < kOGroups; ++gi) {
+          const Exl3Mat& wa = w.ex_woa[gi];
+          grp[gi] = {bf(b.bo) + (size_t)gi * kWoaK, wa.trellis, wa.suh, wa.svh, nullptr,
+                     bf(b.bex_o_mid) + (size_t)gi * kOGroupRows};
+        }
+        dsk::gemv_exl3_grouped(grp, kOGroups, R, kOGroupRows, kWoaK, w.ex_woa[0].bpw, b.bex_xh, s, kQ, kOPart);
+      } else {
+        for (int gi = 0; gi < kOGroups; ++gi) {
+          const Exl3Mat& wa = w.ex_woa[gi];
+          dsk::gemv_exl3(bf(b.bo) + (size_t)gi * kWoaK, R, wa.trellis, wa.suh, wa.svh, kOGroupRows, kWoaK, wa.bpw,
+                         nullptr, bf(b.bex_o_mid) + (size_t)gi * kOGroupRows, b.bex_xh, s, kQ, kOPart);
+        }
+      }
+      dsk::gemv_exl3(bf(b.bex_o_mid), R, w.ex_wob.trellis, w.ex_wob.suh, w.ex_wob.svh, kDim, kOPart, w.ex_wob.bpw,
+                     nullptr, bf(b.bpart), b.bex_xh, s);
+    } else {
+      dsk::gemv_woa(bf(b.bo), R, w.wo_a, w.wo_a_s, kOPart, kWoaK, kOGroupRows, nullptr, cw, false, s, b.boq, b.bos);
+      dsk::gemv_fp8(b.boq, b.bos, R, w.wo_b, w.wo_b_s, kDim, kOPart, bf(b.bpart), cob, s);
+    }
     comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
     attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
     // ---- FFN sublayer: 128 experts, top-3 per row, and the shared expert
@@ -1393,13 +1691,21 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     if (w.gate_all) {
       dsk::gemv_bf16(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, nullptr, cg, false, s);
     } else {
-      dsk::gemv_bf16(bf(b.by), R, w.gate, 32, kDim, b.blg_r, nullptr, cg, false, s);
-      const GatherSeg gl{b.blg_r, 32 * 4, b.blg, kExperts * 4, 32 * 4, R};
+      dsk::gemv_bf16(bf(b.by), R, w.gate, kGatePart, kDim, b.blg_r, nullptr, cg, false, s);
+      const GatherSeg gl{b.blg_r, kGatePart * 4, b.blg, kExperts * 4, kGatePart * 4, R};
       comm_->all_gather(&gl, 1, s);  // COLLECTIVE: all-gather of the router logits
     }
     launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
-           b.bwts, false);
-    dsk::moe(b.bxq, b.bxs, R, b.bidx, b.bwts, w.moe, b.bmoe_ws, b.bymoe, mc, s);
+           b.bwts, w_.is_exl3);
+    if (w_.is_exl3) {
+      dsk::moe_exl3(bf(b.by), R, b.bidx, b.bwts, w.ex_moe, kDim, kInterPart, w.ex_moe_bpw, b.ex_moe_ws, b.bymoe, s);
+      dsk::gemv_exl3_shared_ffn(bf(b.by), R, w.ex_sh1.trellis, w.ex_sh1.suh, w.ex_sh1.svh, w.ex_sh1.bpw,
+                                w.ex_sh3.trellis, w.ex_sh3.suh, w.ex_sh3.svh, w.ex_sh3.bpw,
+                                w.ex_sh2.trellis, w.ex_sh2.suh, w.ex_sh2.svh, w.ex_sh2.bpw,
+                                kDim, kInterPart, b.bex_sh_xh, b.bymoe, s, /*add_to_y=*/true);
+    } else {
+      dsk::moe(b.bxq, b.bxs, R, b.bidx, b.bwts, w.moe, b.bmoe_ws, b.bymoe, mc, s);
+    }
     comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
     attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
   }
@@ -1413,9 +1719,14 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
   const int ndb = draft_rows_batch(), brows = batch_rows();
   dsk::GemvCfg ch{2, 1, 16}, ch8{2, 1, 8};
   attn::hc_pre(b.bxa, b.bpre, R, w_.norm, b.bhxn, b.bhx, s, true);
-  // stack4: with the FP8 copy kept beside the MXFP4 head (DSGB10_HEAD4_C1), passes of several entries read the FP8 copy
-  // once (the paths below) instead of the MXFP4 head once per entry; one-entry passes and draft() read the MXFP4 head
-  if (w_.head4 && (p.n == 1 || !w_.head8)) {  // at most 8 rows a call: each entry's 5, draft()'s call
+  if (w_.is_exl3) {
+    if (R > brows)
+      dsk::gemm_exl3_p(bf(b.bhxn), R, w_.ex_head.trellis, w_.ex_head.suh, w_.ex_head.svh, vrows_, kDim,
+                       w_.ex_head.bpw, b.blogits, nullptr, b.bex_gemm_ws, s);
+    else
+      dsk::gemv_exl3(bf(b.bhxn), R, w_.ex_head.trellis, w_.ex_head.suh, w_.ex_head.svh, vrows_, kDim,
+                     w_.ex_head.bpw, b.blogits, nullptr, b.bex_xh, s);
+  } else if (w_.head4 && (p.n == 1 || !w_.head8)) {  // at most 8 rows a call: each entry's 5, draft()'s call
     for (int q = 0; q < p.n; ++q)
       dsk::gemv_fp4w_f32(bf(b.bhxn) + (size_t)q * ndb * kDim, ndb, w_.head4, w_.head4_s, vrows_, kDim,
                          b.blogits + (size_t)q * ndb * kVocabRank, ch8, s);
@@ -1462,43 +1773,65 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   for (int i = 0; i < kBlocks; ++i) {
     const BlockW& w = w_.b[i];
     bmix(b.bxa, R, w.attn_fn, w.attn_fn_all, w.attn_scale, w.attn_base, w.attn_norm, s);
-    for (int r0 = 0; r0 < R; r0 += brows) {  // small matrices: the narrow pass's GEMV calls (its bits)
-      const int m = std::min(brows, R - r0);
-      const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r) + (size_t)r0 * 320, 320},
-                                  {w.wkv, w.wkv_s, bf(b.bkvp_r) + (size_t)r0 * 128, 128}};
-      dsk::gemv_fp8_multi(b.bxq + (size_t)r0 * kDim, b.bxs + (size_t)r0 * (kDim / 32), m, seg, 2, kDim, c8k, s);
-    }
-    const GatherSeg g[2] = {{b.bqa_r, 320 * 2, b.bqa, kQLora * 2, 320 * 2, R},
-                            {b.bkvp_r, 128 * 2, b.bkvp, 512 * 2, 128 * 2, R}};
-    comm_->all_gather(g, 2, s);  // COLLECTIVE: all-gather of wq_a's and wkv's outputs
-    for (int r0 = 0; r0 < R; r0 += brows) {
-      const int m = std::min(brows, R - r0);
-      attn::DecodePrep a;
-      a.pos = b.bpos + r0, a.table = table_, a.qa = b.bqa + (size_t)r0 * kQLora, a.q_norm = w.q_norm;
-      a.qq = b.bqq + (size_t)r0 * kQLora, a.qs = b.bqs + (size_t)r0 * (kQLora / 32);
-      a.kv_pre = b.bkvp + (size_t)r0 * 512, a.kv_norm = w.kv_norm, a.win = win(i, p.slot + r0);
-      attn::decode_prep(a, m, true, s);
-    }
-    if (gemm) {
-      const dsk::Fp8Seg qb{w.wq_b, w.wq_b_s, bf(b.bqb), 8192};
-      dsk::gemm_fp8_p(b.bqq, b.bqs, R, &qb, 1, kQLora, s);
+    if (w_.is_exl3) {
+      dsk::gemm_exl3_p(bf(b.by), R, w.ex_wqa.trellis, w.ex_wqa.suh, w.ex_wqa.svh, kQaPart, kDim, w.ex_wqa.bpw,
+                       nullptr, bf(b.bqa_r), b.bex_gemm_ws, s);
+      dsk::gemm_exl3_p(bf(b.by), R, w.ex_wkv.trellis, w.ex_wkv.suh, w.ex_wkv.svh, kKvPart, kDim, w.ex_wkv.bpw,
+                       nullptr, bf(b.bkvp_r), b.bex_gemm_ws, s);
     } else {
-      for (int r0 = 0; r0 < R; r0 += brows)
-        dsk::gemv_fp8(b.bqq + (size_t)r0 * kQLora, b.bqs + (size_t)r0 * (kQLora / 32), std::min(brows, R - r0),
-                      w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb) + (size_t)r0 * 8192, cqb, s);
+      for (int r0 = 0; r0 < R; r0 += brows) {  // small matrices: the narrow pass's GEMV calls (its bits)
+        const int m = std::min(brows, R - r0);
+        const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r) + (size_t)r0 * kQaPart, kQaPart},
+                                    {w.wkv, w.wkv_s, bf(b.bkvp_r) + (size_t)r0 * kKvPart, kKvPart}};
+        dsk::gemv_fp8_multi(b.bxq + (size_t)r0 * kDim, b.bxs + (size_t)r0 * (kDim / 32), m, seg, 2, kDim, c8k, s);
+      }
     }
-    attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
-                      b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
-    if (gemm) {
-      dsk::gemm_woa_p(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, b.boq, b.bos, s);
-      const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
-      dsk::gemm_fp8_p(b.boq, b.bos, R, &ob, 1, 2048, s);
+    const GatherSeg g[2] = {{b.bqa_r, kQaPart * 2, b.bqa, kQLora * 2, kQaPart * 2, R},
+                            {b.bkvp_r, kKvPart * 2, b.bkvp, kHead * 2, kKvPart * 2, R}};
+    comm_->all_gather(g, 2, s);  // COLLECTIVE: all-gather of wq_a's and wkv's outputs
+    if (w_.is_exl3) {
+      attn::kv_write(b.bkvp, w.kv_norm, b.bpos, table_, win(i, p.slot), nullptr, R, s);
+      dsk::rmsnorm(bf(b.bqa), bf(w.q_norm), R, kQLora, kEps, bf(b.bex_qn), nullptr, nullptr, s);
+      dsk::gemm_exl3_p(bf(b.bex_qn), R, w.ex_wqb.trellis, w.ex_wqb.suh, w.ex_wqb.svh, kQ, kQLora, w.ex_wqb.bpw,
+                       nullptr, bf(b.bqb), b.bex_gemm_ws, s);
     } else {
       for (int r0 = 0; r0 < R; r0 += brows) {
         const int m = std::min(brows, R - r0);
-        dsk::gemv_woa(bf(b.bo) + (size_t)r0 * 8192, m, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s,
-                      b.boq + (size_t)r0 * 2048, b.bos + (size_t)r0 * (2048 / 32));
-        dsk::gemv_fp8(b.boq + (size_t)r0 * 2048, b.bos + (size_t)r0 * (2048 / 32), m, w.wo_b, w.wo_b_s, kDim, 2048,
+        attn::DecodePrep a;
+        a.pos = b.bpos + r0, a.table = table_, a.qa = b.bqa + (size_t)r0 * kQLora, a.q_norm = w.q_norm;
+        a.qq = b.bqq + (size_t)r0 * kQLora, a.qs = b.bqs + (size_t)r0 * (kQLora / 32);
+        a.kv_pre = b.bkvp + (size_t)r0 * kHead, a.kv_norm = w.kv_norm, a.win = win(i, p.slot + r0);
+        attn::decode_prep(a, m, true, s);
+      }
+      if (gemm) {
+        const dsk::Fp8Seg qb{w.wq_b, w.wq_b_s, bf(b.bqb), kQ};
+        dsk::gemm_fp8_p(b.bqq, b.bqs, R, &qb, 1, kQLora, s);
+      } else {
+        for (int r0 = 0; r0 < R; r0 += brows)
+          dsk::gemv_fp8(b.bqq + (size_t)r0 * kQLora, b.bqs + (size_t)r0 * (kQLora / 32), std::min(brows, R - r0),
+                        w.wq_b, w.wq_b_s, kQ, kQLora, bf(b.bqb) + (size_t)r0 * kQ, cqb, s);
+      }
+    }
+    attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
+                      b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
+    if (w_.is_exl3) {
+      for (int gi = 0; gi < kOGroups; ++gi) {
+        const Exl3Mat& wa = w.ex_woa[gi];
+        dsk::gemm_exl3_p(bf(b.bo) + (size_t)gi * kWoaK, R, wa.trellis, wa.suh, wa.svh, kOGroupRows, kWoaK, wa.bpw,
+                         nullptr, bf(b.bex_o_mid) + (size_t)gi * kOGroupRows, b.bex_gemm_ws, s, kQ, kOPart);
+      }
+      dsk::gemm_exl3_p(bf(b.bex_o_mid), R, w.ex_wob.trellis, w.ex_wob.suh, w.ex_wob.svh, kDim, kOPart, w.ex_wob.bpw,
+                       nullptr, bf(b.bpart), b.bex_gemm_ws, s);
+    } else if (gemm) {
+      dsk::gemm_woa_p(bf(b.bo), R, w.wo_a, w.wo_a_s, kOPart, kWoaK, kOGroupRows, nullptr, b.boq, b.bos, s);
+      const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
+      dsk::gemm_fp8_p(b.boq, b.bos, R, &ob, 1, kOPart, s);
+    } else {
+      for (int r0 = 0; r0 < R; r0 += brows) {
+        const int m = std::min(brows, R - r0);
+        dsk::gemv_woa(bf(b.bo) + (size_t)r0 * kQ, m, w.wo_a, w.wo_a_s, kOPart, kWoaK, kOGroupRows, nullptr, cw, false, s,
+                      b.boq + (size_t)r0 * kOPart, b.bos + (size_t)r0 * (kOPart / 32));
+        dsk::gemv_fp8(b.boq + (size_t)r0 * kOPart, b.bos + (size_t)r0 * (kOPart / 32), m, w.wo_b, w.wo_b_s, kDim, kOPart,
                       bf(b.bpart) + (size_t)r0 * kDim, cob, s);
       }
     }
@@ -1511,7 +1844,20 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
                      b.blg + (size_t)r0 * kExperts, nullptr, cg, false, s);
     launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
            b.bwts, true);
-    dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s);
+    if (w_.is_exl3) {
+      dsk::moe_exl3_prefill(bf(b.by), R, b.bidx, b.bwts, kExperts, w.ex_moe, kDim, kInterPart, w.ex_moe_bpw,
+                            b.bex_gemm_ws, b.bymoe, s);
+      dsk::gemm_exl3_p(bf(b.by), R, w.ex_sh1.trellis, w.ex_sh1.suh, w.ex_sh1.svh, kInterPart, kDim, w.ex_sh1.bpw,
+                       nullptr, bf(b.bex_sh_up1), b.bex_gemm_ws, s);
+      dsk::gemm_exl3_p(bf(b.by), R, w.ex_sh3.trellis, w.ex_sh3.suh, w.ex_sh3.svh, kInterPart, kDim, w.ex_sh3.bpw,
+                       nullptr, bf(b.bex_sh_up3), b.bex_gemm_ws, s);
+      dsk::swiglu_bf16(bf(b.bex_sh_up1), bf(b.bex_sh_up3), bf(b.bex_sh_up1), (size_t)R * kInterPart, s);
+      dsk::gemm_exl3_p(bf(b.bex_sh_up1), R, w.ex_sh2.trellis, w.ex_sh2.suh, w.ex_sh2.svh, kDim, kInterPart,
+                       w.ex_sh2.bpw, b.bex_sh_out, nullptr, b.bex_gemm_ws, s);
+      dsk::add_f32_inplace(b.bymoe, b.bex_sh_out, (size_t)R * kDim, s);
+    } else {
+      dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s);
+    }
     comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
     attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
   }

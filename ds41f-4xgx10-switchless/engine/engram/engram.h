@@ -14,6 +14,9 @@
 
 namespace engram {
 
+#ifndef DSGB10_TP
+#define DSGB10_TP 4
+#endif
 constexpr int kLayers = 2;               // Engram layers; model layers 1 and 14
 constexpr int kMaxNgram = 4;             // n-grams of size 2..4
 constexpr int kOrders = kMaxNgram - 1;
@@ -21,7 +24,7 @@ constexpr int kHeads = 8;
 constexpr int kCols = kOrders * kHeads;  // rows per position per layer: order-major, then head
 constexpr int kRowBytes = 264;           // 256 e4m3 + 8 ue8m0
 constexpr int kWeightBytes = 256;
-constexpr int kWorld = 4;
+constexpr int kWorld = DSGB10_TP;
 
 // ---- hashing --------------------------------------------------------------------------------
 

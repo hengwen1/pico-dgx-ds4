@@ -73,9 +73,11 @@ uint64_t fnv(const void* p, size_t n) {
 }
 
 bool same_on_all_ranks(Ring& ring, uint64_t h) {
-  uint64_t all[4];
+  uint64_t all[comm::kRanks]{};
   ring.allgather_host(&h, all, sizeof h);
-  return all[0] == all[1] && all[1] == all[2] && all[2] == all[3];
+  for (int k = 1; k < ring.world(); k++)
+    if (all[k] != all[0]) return false;
+  return true;
 }
 
 // ------------------------------------------------------------------ correctness
@@ -118,6 +120,7 @@ void split_allreduce_bf16(const DevChannel& ch, const void* in, void* out, size_
 int test_correct(Ring& ring, cudaStream_t st) {
   const DevChannel& ch = ring.dev();
   const int r = ring.rank();
+  const int W = ring.world();
   int failures = 0;
   enum Kind { kArBf16, kArF32, kGather, kRsBf16, kRsF32, kBulkBf16, kBulkF32, kSplitBf16, kRsBulkBf16, kRsBulkF32, kBulkF32Bf16 };
   static const char* names[] = {"allreduce bf16", "allreduce f32", "allgather",     "redscatter bf16",
@@ -182,8 +185,8 @@ int test_correct(Ring& ring, cudaStream_t st) {
       case kRsBulkF32: comm::reduce_scatter_bulk_f32(ch, fi, fo, n, st); break;
       case kBulkF32Bf16: comm::allreduce_bulk_f32_bf16(ch, fi, bo, n, st); break;
     }
-    const size_t out_n = kind == kGather ? 4 * n : rs ? n / 4 : n;
-    const size_t first = rs ? r * (n / 4) : 0;  // element of the full vector that out[0] is
+    const size_t out_n = kind == kGather ? (size_t)W * n : rs ? n / W : n;
+    const size_t first = rs ? (size_t)r * (n / W) : 0;  // element of the full vector that out[0] is
     const size_t out_bytes = out_n * (bf16 || kind == kBulkF32Bf16 ? 2 : 4);
     CUDA_CHECK(cudaMemcpyAsync(h_out.data(), d_out, out_bytes, cudaMemcpyDeviceToHost, st));
     sync_or_die(ring, st, 30, "correct");
@@ -192,17 +195,17 @@ int test_correct(Ring& ring, cudaStream_t st) {
       const size_t i = first + o;
       if (kind == kBulkF32Bf16) {  // the fp32 sum in rank order, rounded once
         float acc = test_value(0, i, salt);
-        for (int k = 1; k < 4; k++) acc += test_value(k, i, salt);
+        for (int k = 1; k < W; k++) acc += test_value(k, i, salt);
         __nv_bfloat16 want = __float2bfloat16_rn(acc);
         if (memcmp(&want, h_out.data() + 2 * o, 2)) bad++;
       } else if (bf16) {
         float acc = __bfloat162float(__float2bfloat16(test_value(0, i, salt)));
-        for (int k = 1; k < 4; k++) acc += __bfloat162float(__float2bfloat16(test_value(k, i, salt)));
+        for (int k = 1; k < W; k++) acc += __bfloat162float(__float2bfloat16(test_value(k, i, salt)));
         __nv_bfloat16 want = __float2bfloat16_rn(acc);
         if (memcmp(&want, h_out.data() + 2 * o, 2)) bad++;
       } else if (kind != kGather) {
         float acc = test_value(0, i, salt);
-        for (int k = 1; k < 4; k++) acc += test_value(k, i, salt);
+        for (int k = 1; k < W; k++) acc += test_value(k, i, salt);
         if (memcmp(&acc, h_out.data() + 4 * o, 4)) bad++;
       } else {
         size_t k = i / n, j = i % n;
@@ -214,7 +217,7 @@ int test_correct(Ring& ring, cudaStream_t st) {
     const uint64_t h = fnv(h_out.data(), out_bytes);
     bool same = true;
     if (rs) {
-      uint64_t all[4];
+      uint64_t all[comm::kRanks]{};
       ring.allgather_host(&h, all, sizeof h);
     } else {
       same = same_on_all_ranks(ring, h);
@@ -227,13 +230,13 @@ int test_correct(Ring& ring, cudaStream_t st) {
       std::printf("  ok %-15s %9zu B (exact%s)\n", names[kind], bytes, rs ? "" : ", identical on all ranks");
     }
   }
-  // reduce-scatters by rows of a column block: in [4 rows][ld], block [c0, c0 + cols); out [rows][ld_out]
+  // reduce-scatters by rows of a column block: in [W rows][ld], block [c0, c0 + cols); out [rows][ld_out]
   for (int f32 = 0; f32 < 2; f32++)
     for (int shape = 0; shape < 3; shape++) {
       const int dims[3][4] = {{8, 64, 128, 16}, {37, 1280, 5120, 2560}, {300, 2560, 5120, 1280}};  // rows cols ld c0
       const int rows = dims[shape][0], cols = dims[shape][1], ld = dims[shape][2], c0 = dims[shape][3];
       const int ld_out = cols + 64, es = f32 ? 4 : 2;
-      const size_t nin = (size_t)4 * rows * ld, nout = (size_t)rows * ld_out;
+      const size_t nin = (size_t)W * rows * ld, nout = (size_t)rows * ld_out;
       uint8_t *ri, *ro;
       CUDA_CHECK(cudaMalloc(&ri, nin * es));
       CUDA_CHECK(cudaMalloc(&ro, nout * es));
@@ -264,16 +267,16 @@ int test_correct(Ring& ring, cudaStream_t st) {
           const size_t i = (size_t)(r * rows + rr) * ld + c0 + c;
           if (f32) {
             float acc = test_value(0, i, salt);
-            for (int k = 1; k < 4; k++) acc += test_value(k, i, salt);
+            for (int k = 1; k < W; k++) acc += test_value(k, i, salt);
             if (memcmp(&acc, hout.data() + 4 * o, 4)) bad++;
           } else {
             float acc = __bfloat162float(__float2bfloat16(test_value(0, i, salt)));
-            for (int k = 1; k < 4; k++) acc += __bfloat162float(__float2bfloat16(test_value(k, i, salt)));
+            for (int k = 1; k < W; k++) acc += __bfloat162float(__float2bfloat16(test_value(k, i, salt)));
             __nv_bfloat16 want = __float2bfloat16_rn(acc);
             if (memcmp(&want, hout.data() + 2 * o, 2)) bad++;
           }
         }
-      uint64_t hh = fnv(hout.data(), nout * es), all[4];
+      uint64_t hh = fnv(hout.data(), nout * es), all[comm::kRanks]{};
       ring.allgather_host(&hh, all, sizeof hh);
       if (bad) {
         failures++;
@@ -289,7 +292,7 @@ int test_correct(Ring& ring, cudaStream_t st) {
     for (int shape = 0; shape < 3; shape++) {
       const size_t sz[3][3] = {{16, 48, 1024}, {cap / 3 & ~15ull, 160, cap + 4096}, {5 * cap + 16, 3 * cap / 4 & ~15ull, 48}};
       size_t tot_in = 0, tot_out = 0;
-      for (int g = 0; g < 3; g++) tot_in += sz[shape][g], tot_out += 4 * sz[shape][g];
+      for (int g = 0; g < 3; g++) tot_in += sz[shape][g], tot_out += (size_t)W * sz[shape][g];
       uint8_t *mi, *mo;
       CUDA_CHECK(cudaMalloc(&mi, tot_in));
       CUDA_CHECK(cudaMalloc(&mo, tot_out));
@@ -301,14 +304,14 @@ int test_correct(Ring& ring, cudaStream_t st) {
         const size_t b = sz[shape][g];
         for (size_t j = 0; j < b / 4; j++) hin[oi / 4 + j] = mix(((uint64_t)salt << 40) ^ ((uint64_t)r << 32) ^ ((uint64_t)g << 28) ^ j);
         segs[g] = {inplace ? (const void*)(mo + oo + r * b) : (const void*)(mi + oi), mo + oo, b};
-        oi += b, oo += 4 * b;
+        oi += b, oo += (size_t)W * b;
       }
       if (inplace) {  // each segment's own slot holds the input
         oi = 0, oo = 0;
         for (int g = 0; g < 3; g++) {
           const size_t b = sz[shape][g];
           CUDA_CHECK(cudaMemcpyAsync(mo + oo + r * b, hin.data() + oi / 4, b, cudaMemcpyHostToDevice, st));
-          oi += b, oo += 4 * b;
+          oi += b, oo += (size_t)W * b;
         }
       } else {
         CUDA_CHECK(cudaMemcpyAsync(mi, hin.data(), tot_in, cudaMemcpyHostToDevice, st));
@@ -320,10 +323,10 @@ int test_correct(Ring& ring, cudaStream_t st) {
       oo = 0;
       for (int g = 0; g < 3; g++) {
         const size_t b = sz[shape][g];
-        for (int k = 0; k < 4; k++)
+        for (int k = 0; k < W; k++)
           for (size_t j = 0; j < b / 4; j++)
             if (hout[(oo + k * b) / 4 + j] != mix(((uint64_t)salt << 40) ^ ((uint64_t)k << 32) ^ ((uint64_t)g << 28) ^ j)) bad++;
-        oo += 4 * b;
+        oo += (size_t)W * b;
       }
       const bool same = same_on_all_ranks(ring, fnv(hout.data(), tot_out));
       if (bad || !same) {
@@ -352,7 +355,7 @@ int test_correct(Ring& ring, cudaStream_t st) {
     int bad = 0;
     for (int i = 0; i < rows; i++) {
       comm::ArgMax best{-1e30f, 0x7fffffff};
-      for (int k = 0; k < 4; k++) {
+      for (int k = 0; k < W; k++) {
         comm::ArgMax a{float((i * 7 + k * 3) % 5), 1000 * k + i};
         if (a.v > best.v || (a.v == best.v && a.i < best.i)) best = a;
       }
@@ -389,12 +392,13 @@ __global__ void integrity_kernel(DevChannel ch, uint32_t nbytes, unsigned long l
   for (uint32_t c = t0; c < chunks; c += stride)
     sb[c] = make_uint4(word_pattern(s, ch.rank, 4 * c), word_pattern(s, ch.rank, 4 * c + 1),
                        word_pattern(s, ch.rank, 4 * c + 2), word_pattern(s, ch.rank, 4 * c + 3));
-  // every third collective (sizes a multiple of 64) is a reduce-scatter: check only this rank's quarter
-  const bool rs = s % 3 == 1 && nbytes % 64 == 0;
+  // every third collective (sizes a multiple of 16*world) is a reduce-scatter: check only this rank's shard
+  const bool rs = s % 3 == 1 && nbytes % (16U * (uint32_t)ch.world) == 0;
   comm::post_grid(ch, s, nbytes, rs ? comm::kOpReduceScatter : comm::kOpAllExchange);
   comm::wait_all(ch, s);
-  const uint32_t c0 = rs ? ch.rank * (chunks / 4) : 0, c1 = rs ? c0 + chunks / 4 : chunks;
-  for (int k = 0; k < comm::kRanks; k++) {
+  const uint32_t c0 = rs ? (uint32_t)ch.rank * (chunks / (uint32_t)ch.world) : 0;
+  const uint32_t c1 = rs ? c0 + chunks / (uint32_t)ch.world : chunks;
+  for (int k = 0; k < ch.world; k++) {
     const uint8_t* p = comm::src(ch, s, k);
     for (uint32_t c = c0 + t0; c < c1; c += stride) {
       uint4 v = comm::ld_cv16(p + (size_t)c * 16);
@@ -448,13 +452,15 @@ int test_integrity(Ring& ring, cudaStream_t st, long total) {
   unsigned long long err = 0, info[6] = {0};
   CUDA_CHECK(cudaMemcpy(&err, d_err, 8, cudaMemcpyDeviceToHost));
   CUDA_CHECK(cudaMemcpy(info, d_info, sizeof info, cudaMemcpyDeviceToHost));
-  unsigned long long all_err[4];
+  unsigned long long all_err[comm::kRanks]{};
   ring.allgather_host(&err, all_err, 8);
-  if (ring.rank() == 0)
+  if (ring.rank() == 0) {
     std::printf("  integrity: %ld collectives (sizes 16 B to %u B, mean %.0f B), %.1f s, %.1f us each; "
-                "mismatched words per rank: %llu %llu %llu %llu\n",
-                reps * nodes, ch.cap, sum / nodes, dt, dt * 1e6 / (reps * nodes), all_err[0], all_err[1],
-                all_err[2], all_err[3]);
+                "mismatched words per rank:",
+                reps * nodes, ch.cap, sum / nodes, dt, dt * 1e6 / (reps * nodes));
+    for (int k = 0; k < ring.world(); k++) std::printf(" %llu", all_err[k]);
+    std::printf("\n");
+  }
   if (err)
     std::printf("rank %d first mismatch: seq %llu from rank %llu word %llu got %08llx want %08llx (size %llu)\n",
                 ring.rank(), info[0], info[1], info[2], info[3], info[4], info[5]);
@@ -479,12 +485,12 @@ __global__ void bulk_fill_kernel(const uint32_t* round, int rank, __nv_bfloat16*
     in[j] = __float2bfloat16(bulk_value(r, rank, j));
 }
 
-__global__ void bulk_check_kernel(uint32_t* round, const __nv_bfloat16* out, uint32_t n, unsigned long long* err,
-                                  unsigned long long* info, unsigned int* done) {
+__global__ void bulk_check_kernel(uint32_t* round, int world, const __nv_bfloat16* out, uint32_t n,
+                                  unsigned long long* err, unsigned long long* info, unsigned int* done) {
   const uint32_t r = *round;
   for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < n; j += gridDim.x * blockDim.x) {
     float want = 0;
-    for (int k = 0; k < comm::kRanks; k++) want += bulk_value(r, k, j);
+    for (int k = 0; k < world; k++) want += bulk_value(r, k, j);
     const float got = __bfloat162float(out[j]);
     if (got != want && atomicAdd(err, 1ull) == 0) {
       info[0] = r;
@@ -535,7 +541,7 @@ int test_bulk_integrity(Ring& ring, cudaStream_t st, long total, size_t max_byte
     const uint32_t n = b / 2;
     bulk_fill_kernel<<<32, 256, 0, st>>>(d_round, ring.rank(), d_in, n);
     comm::allreduce_bulk_bf16(ch, d_in, d_out, n, st, blocks);
-    bulk_check_kernel<<<32, 256, 0, st>>>(d_round, d_out, n, d_err, d_info, d_done);
+    bulk_check_kernel<<<32, 256, 0, st>>>(d_round, ring.world(), d_out, n, d_err, d_info, d_done);
   }
   CUDA_CHECK(cudaStreamEndCapture(st, &g));
   CUDA_CHECK(cudaGraphInstantiate(&ge, g, 0));
@@ -551,13 +557,15 @@ int test_bulk_integrity(Ring& ring, cudaStream_t st, long total, size_t max_byte
   unsigned long long err = 0, info[5] = {0};
   CUDA_CHECK(cudaMemcpy(&err, d_err, 8, cudaMemcpyDeviceToHost));
   CUDA_CHECK(cudaMemcpy(info, d_info, sizeof info, cudaMemcpyDeviceToHost));
-  unsigned long long all_err[4];
+  unsigned long long all_err[comm::kRanks]{};
   ring.allgather_host(&err, all_err, 8);
-  if (ring.rank() == 0)
+  if (ring.rank() == 0) {
     std::printf("  bulk integrity: %ld bulk all-reduces (64 B to %zu B, mean %.0f B, chunk %u B), %.1f s; "
-                "wrong sums per rank: %llu %llu %llu %llu\n",
-                reps * nodes, max_bytes, sum / nodes, ch.cap & ~63u, dt, all_err[0], all_err[1], all_err[2],
-                all_err[3]);
+                "wrong sums per rank:",
+                reps * nodes, max_bytes, sum / nodes, ch.cap & ~63u, dt);
+    for (int k = 0; k < ring.world(); k++) std::printf(" %llu", all_err[k]);
+    std::printf("\n");
+  }
   if (err)
     std::printf("rank %d first wrong sum: round %llu element %llu of %llu got %lld want %lld\n", ring.rank(), info[0],
                 info[1], info[2], (long long)info[3], (long long)info[4]);
@@ -632,15 +640,16 @@ void test_latency(Ring& ring, cudaStream_t st) {
 // all-exchange all-reduces of cap-sized pieces. GB/s = payload bytes / time.
 void test_bulk(Ring& ring, cudaStream_t st, size_t max_bytes, int blocks) {
   const DevChannel& ch = ring.dev();
+  const int W = ring.world();
   void *d_in, *d_out;
   CUDA_CHECK(cudaMalloc(&d_in, max_bytes));
   CUDA_CHECK(cudaMalloc(&d_out, max_bytes));
   CUDA_CHECK(cudaMemset(d_in, 0, max_bytes));
   if (ring.rank() == 0)
     std::printf("  %10s %12s %8s %14s %8s %12s %8s %12s %8s %12s %8s   (bf16, %d blocks, chunk %u B; all-gathers of "
-                "bytes/4 per rank; reduce-scatter of bytes per rank)\n",
+                "bytes/%d per rank; reduce-scatter of bytes per rank)\n",
                 "bytes", "bulk us", "GB/s", "chained AR us", "GB/s", "allgather us", "GB/s", "redscat us", "GB/s",
-                "ag multi us", "GB/s", blocks, ch.cap & ~63u);
+                "ag multi us", "GB/s", blocks, ch.cap & ~63u, W);
   for (size_t b = 65536; b <= max_bytes; b *= 2) {
     const int reps = b <= (1 << 20) ? 20 : 5, per = b <= (1 << 20) ? 10 : 2;
     double tb = time_graph(ring, st, per, reps, [&] {
@@ -653,11 +662,11 @@ void test_bulk(Ring& ring, cudaStream_t st, size_t max_bytes, int blocks) {
                              len / 2, st);
       }
     });
-    double tg = time_graph(ring, st, per, reps, [&] { comm::allgather(ch, d_in, d_out, b / 4, st); });
+    double tg = time_graph(ring, st, per, reps, [&] { comm::allgather(ch, d_in, d_out, b / W, st); });
     double tr = time_graph(ring, st, per, reps, [&] {
       comm::reduce_scatter_bulk_bf16(ch, (const __nv_bfloat16*)d_in, (__nv_bfloat16*)d_out, b / 2, st, blocks);
     });
-    const comm::AgSeg seg{d_in, d_out, b / 4};
+    const comm::AgSeg seg{d_in, d_out, b / W};
     double tm = time_graph(ring, st, per, reps, [&] { comm::allgather_multi(ch, &seg, 1, st, blocks); });
     if (ring.rank() == 0)
       std::printf("  %10zu %12.1f %8.2f %14.1f %8.2f %12.1f %8.2f %12.1f %8.2f %12.1f %8.2f\n", b, tb, b / tb / 1e3, tc,
@@ -931,11 +940,12 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
 #else
   const DevChannel& ch = ring.dev();
   const int r = ring.rank();
-  const size_t piece = (ch.cap / 4) & ~63ull;
+  const int W = ring.world();
+  const size_t piece = (ch.cap / W) & ~63ull;
   uint32_t salt = 0x7ace;
   int failures = 0;
-  // the fewest rows from `want` up whose quarter (rows * rb bytes) has n pieces, the last one short by a count of
-  // 16-byte units at least a quarter of the grid's threads away from a multiple of them (so its quarters shift
+  // the fewest rows from `want` up whose shard (rows * rb bytes) has n pieces, the last one short by a count of
+  // 16-byte units at least a quarter of the grid's threads away from a multiple of them (so its shards shift
   // well onto other blocks' units)
   auto pick = [&](size_t want, size_t rb, size_t n, size_t threads) {
     for (size_t rows = want;; ++rows) {
@@ -947,12 +957,15 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
   };
   // every rank's count of wrong elements; a failure on any rank fails the test on all of them
   auto report = [&](const std::string& what, size_t bad, size_t total) {
-    uint64_t b = bad, all[4];
+    uint64_t b = bad, all[comm::kRanks]{}, sum = 0;
     ring.allgather_host(&b, all, sizeof b);
-    if (all[0] + all[1] + all[2] + all[3]) {
-      if (r == 0)
-        std::printf("  FAIL race %s: wrong of %zu per rank: %lu %lu %lu %lu\n", what.c_str(), total, all[0], all[1],
-                    all[2], all[3]);
+    for (int k = 0; k < W; k++) sum += all[k];
+    if (sum) {
+      if (r == 0) {
+        std::printf("  FAIL race %s: wrong of %zu per rank:", what.c_str(), total);
+        for (int k = 0; k < W; k++) std::printf(" %lu", all[k]);
+        std::printf("\n");
+      }
       return 1;
     }
     if (r == 0) std::printf("  ok race %s (exact on every rank)\n", what.c_str());
@@ -967,13 +980,13 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
   for (size_t np = 4; np <= 5; ++np) {
     const int cols = 1280, ld = 5120, c0 = 1280, blocks = 8;
     const int rows = (int)pick(piece * (np == 4 ? 379 : 441) / 100 / (cols * 4), cols * 4, np, blocks * 1024);
-    const size_t nin = (size_t)4 * rows * ld, nout = (size_t)rows * cols, q = (size_t)rows * cols * 4;
+    const size_t nin = (size_t)W * rows * ld, nout = (size_t)rows * cols, q = (size_t)rows * cols * 4;
     float *ri, *ro;
     CUDA_CHECK(cudaMalloc(&ri, nin * 4));
     CUDA_CHECK(cudaMalloc(&ro, nout * 4));
     std::vector<float> hin(nin, 0.f), hout(nout);
     ++salt;
-    for (size_t row = 0; row < (size_t)4 * rows; ++row)
+    for (size_t row = 0; row < (size_t)W * rows; ++row)
       for (int c = 0; c < cols; ++c) hin[row * ld + c0 + c] = test_value(r, row * ld + c0 + c, salt);
     CUDA_CHECK(cudaMemcpyAsync(ri, hin.data(), nin * 4, cudaMemcpyHostToDevice, st));
     for (int stall = 0; stall < 2; ++stall) {
@@ -987,7 +1000,7 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
         for (int c = 0; c < cols; ++c) {
           const size_t i = (size_t)(r * rows + rr) * ld + c0 + c;
           float acc = test_value(0, i, salt);
-          for (int k = 1; k < 4; ++k) acc += test_value(k, i, salt);
+          for (int k = 1; k < W; ++k) acc += test_value(k, i, salt);
           if (memcmp(&acc, &hout[(size_t)rr * cols + c], 4)) ++bad;
         }
       char w[160];
@@ -1010,7 +1023,7 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
     comm::A2aSeg segs[2];
     ++salt;
     for (int g = 0; g < nseg; ++g) {
-      const size_t words = (size_t)4 * rows * rbs[g] / 4;
+      const size_t words = (size_t)W * rows * rbs[g] / 4;
       CUDA_CHECK(cudaMalloc(&din[g], words * 4));
       CUDA_CHECK(cudaMalloc(&dout[g], words * 4));
       hin[g].resize(words), hout[g].resize(words);
@@ -1028,7 +1041,7 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
       size_t bad = 0, total = 0;
       for (int g = 0; g < nseg; ++g) {
         const size_t wpr = rbs[g] / 4;  // words a row
-        for (int k = 0; k < 4; ++k)
+        for (int k = 0; k < W; ++k)
           for (int rr = 0; rr < rows; ++rr)
             for (size_t j = 0; j < wpr; ++j) {
               const size_t w = ((size_t)r * rows + rr) * wpr + j;
@@ -1068,8 +1081,8 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
     for (int g = 0; g < nseg; ++g) {
       const size_t words = rows * rbs[g] / 4;
       CUDA_CHECK(cudaMalloc(&din[g], words * 4));
-      CUDA_CHECK(cudaMalloc(&dout[g], 4 * words * 4));
-      hin[g].resize(words), hout[g].resize(4 * words);
+      CUDA_CHECK(cudaMalloc(&dout[g], (size_t)W * words * 4));
+      hin[g].resize(words), hout[g].resize((size_t)W * words);
       for (size_t w = 0; w < words; ++w) hin[g][w] = mix(((uint64_t)salt << 40) ^ ((uint64_t)r << 32) ^ ((uint64_t)g << 28) ^ w);
       CUDA_CHECK(cudaMemcpyAsync(din[g], hin[g].data(), words * 4, cudaMemcpyHostToDevice, st));
       segs[g] = {din[g], dout[g], words * 4};
@@ -1084,7 +1097,7 @@ int test_race(Ring& ring, cudaStream_t st, uint32_t stall_us) {
       size_t bad = 0, total = 0;
       for (int g = 0; g < nseg; ++g) {
         const size_t words = hin[g].size();
-        for (int k = 0; k < 4; ++k)
+        for (int k = 0; k < W; ++k)
           for (size_t w = 0; w < words; ++w, ++total)
             if (hout[g][k * words + w] != mix(((uint64_t)salt << 40) ^ ((uint64_t)k << 32) ^ ((uint64_t)g << 28) ^ w)) ++bad;
       }
@@ -1116,6 +1129,14 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "--rank" && i + 1 < argc) o.rank = atoi(argv[++i]);
+    else if (a == "--world" && i + 1 < argc) o.world = atoi(argv[++i]);
+    else if (a == "--transport" && i + 1 < argc) {
+      std::string t = argv[++i];
+      o.transport = t == "mgbe_zc" ? comm::Options::kTransportMgbeZc
+                    : t == "ibv"   ? comm::Options::kTransportIbv
+                                   : comm::Options::kTransportAuto;
+    }
+    else if (a == "--mgbe-ports" && i + 1 < argc) o.mgbe_ports = argv[++i];
     else if (a == "--fleet" && i + 1 < argc) o.fleet = argv[++i];
     else if (a == "--cap" && i + 1 < argc) o.cap = atol(argv[++i]);
     else if (a == "--integrity" && i + 1 < argc) integrity_n = atol(argv[++i]);

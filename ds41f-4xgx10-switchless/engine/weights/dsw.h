@@ -30,9 +30,13 @@ enum class DType : uint32_t {
   F8_E4M3 = 3,  // e4m3fn
   F8_E8M0 = 4,  // ue8m0 scale: 2^(byte - 127)
   E2M1X2 = 5,   // packed fp4 e2m1, two per byte, low nibble first; the last dim of `shape` counts bytes
+  F16 = 6,      // ieee fp16 (EXL3 suh/svh scales, fp16 router gate / weights_proj)
+  EXL3 = 7,     // packed EXL3 mul1 trellis uint16 tiles: [K/16, N/16, 16*bpw] (or [E, K/16, N/16, 16*bpw])
 };
 
-inline uint32_t dtype_bytes(DType t) { return t == DType::F32 ? 4 : t == DType::BF16 ? 2 : 1; }
+inline uint32_t dtype_bytes(DType t) {
+  return t == DType::F32 ? 4 : (t == DType::BF16 || t == DType::F16 || t == DType::EXL3) ? 2 : 1;
+}
 inline const char* dtype_name(DType t) {
   switch (t) {
     case DType::F32: return "F32";
@@ -40,6 +44,8 @@ inline const char* dtype_name(DType t) {
     case DType::F8_E4M3: return "F8_E4M3";
     case DType::F8_E8M0: return "F8_E8M0";
     case DType::E2M1X2: return "E2M1X2";
+    case DType::F16: return "F16";
+    case DType::EXL3: return "EXL3";
   }
   return "?";
 }
@@ -50,6 +56,8 @@ enum class SliceKind : uint32_t {
   Rows = 2,        // rows [R/world * rank, +R/world)
   Cols = 3,        // columns [C/world * rank, +C/world)
   RowsSeg = 4,     // dim 0 is `nseg` equal segments; each segment's rows are split as in Rows
+  ColsSeg = 5,     // dim 1 is `nseg` equal segments; each segment's cols are split as in Cols (EXL3 engram.wkv)
+  RankSlice = 6,   // per-rank subset of numbered slice tensors (e.g. EXL3 wo_a.slice.{0..7})
 };
 
 inline const char* kind_name(SliceKind k) {
@@ -58,6 +66,8 @@ inline const char* kind_name(SliceKind k) {
     case SliceKind::Rows: return "rows";
     case SliceKind::Cols: return "cols";
     case SliceKind::RowsSeg: return "rows-seg";
+    case SliceKind::ColsSeg: return "cols-seg";
+    case SliceKind::RankSlice: return "rank-slice";
   }
   return "?";
 }
@@ -78,6 +88,8 @@ enum class Layout : uint32_t {
   //   values  E2M1X2 [N][K/2]: the 4 bytes [n][32p + 16l + 4t, +4) go to ((n16*P + p)*32 + 4g + t)*16 + 4j;
   //   scales F8_E8M0 [N][K/32]: byte [n][2p + l] goes to ((n16*P + p)*8 + g)*4 + j.
   L3 = 3,
+  // EXL3 mul1 packed trellis tiles: native [K/16][N/16][16*bpw] (or [E][K/16][N/16][16*bpw]) uint16.
+  EXL3 = 4,
 };
 
 inline const char* layout_name(Layout l) {
@@ -86,6 +98,7 @@ inline const char* layout_name(Layout l) {
     case Layout::L1: return "L1";
     case Layout::L2: return "L2";
     case Layout::L3: return "L3";
+    case Layout::EXL3: return "EXL3";
   }
   return "?";
 }

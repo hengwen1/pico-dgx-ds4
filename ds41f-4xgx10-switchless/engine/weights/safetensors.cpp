@@ -179,7 +179,7 @@ const SrcTensor& Checkpoint::at(const std::string& name) const {
   return it->second;
 }
 
-Checkpoint Checkpoint::open(const std::string& dir) {
+Checkpoint Checkpoint::open(const std::string& dir, bool strict_index) {
   Checkpoint ck;
   ck.dir = dir;
   DIR* d = ::opendir(dir.c_str());
@@ -228,17 +228,20 @@ Checkpoint Checkpoint::open(const std::string& dir) {
     }
   }
 
-  // the index, when present, must name exactly the tensors found and put each in its shard
+  // the index, when present, must name exactly the tensors found and put each in its shard (unless !strict_index)
   std::string idx_path = dir + "/model.safetensors.index.json";
   if (::access(idx_path.c_str(), R_OK) == 0) {
     Json idx = Json::parse(read_text(idx_path));
     const Json* wm = idx.get("weight_map");
     if (!wm) die("%s has no weight_map", idx_path.c_str());
-    if (wm->obj.size() != ck.tensors.size())
+    if (strict_index && wm->obj.size() != ck.tensors.size())
       die("index names %zu tensors, shards hold %zu", wm->obj.size(), ck.tensors.size());
     for (auto& [name, file] : wm->obj) {
       auto it = ck.tensors.find(name);
-      if (it == ck.tensors.end()) die("index names %s, which no shard holds", name.c_str());
+      if (it == ck.tensors.end()) {
+        if (strict_index) die("index names %s, which no shard holds", name.c_str());
+        continue;
+      }
       const std::string& path = ck.shards[it->second.shard];
       if (path.size() < file.s.size() || path.compare(path.size() - file.s.size(), file.s.size(), file.s) != 0)
         die("index puts %s in %s, found in %s", name.c_str(), file.s.c_str(), path.c_str());

@@ -15,7 +15,10 @@ LBD=$(fleet_local "$BD") LLD=$(fleet_local "$LD")
 mkdir -p "$LBD" "$LLD"
 cp "$BIN" "$LBD/$NAME"
 cp "$FLEET" "$LBD/fleet.conf"
-for w in "${FLEET_WORKERS[@]}"; do scp -q "$BIN" "$w:$(fleet_rel "$BD")/$NAME"; done
+for w in "${FLEET_WORKERS[@]}"; do
+  ssh "$w" "mkdir -p $BD $LD"
+  scp -q "$BIN" "$w:$(fleet_rel "$BD")/$NAME"
+done
 ARGS="$*"
 r=1
 for w in "${FLEET_WORKERS[@]}"; do

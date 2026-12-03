@@ -169,13 +169,18 @@ void pack(const dsw::Checkpoint& ck, const Table& tb, uint64_t lo, uint64_t hi, 
 int main(int argc, char** argv) {
   std::vector<std::string> pos;
   long long only_layer = -1;
+  uint64_t world = uint64_t(kWorld);
   bool window = false;
   uint64_t wa = 0, wb = 0;
   for (int i = 1; i < argc; i++) {
     const std::string a = argv[i];
-    if ((a == "--layer" || a == "--rows") && i + 1 >= argc) die("engram_pack: %s needs a value", a.c_str());
+    if ((a == "--layer" || a == "--rows" || a == "--world") && i + 1 >= argc)
+      die("engram_pack: %s needs a value", a.c_str());
     if (a == "--layer") {
       only_layer = (long long)number(argv[++i], "--layer");
+    } else if (a == "--world") {
+      world = number(argv[++i], "--world");
+      if (world < 1) die("engram_pack: --world must be >= 1");
     } else if (a == "--rows") {
       const std::string v = argv[++i];
       const size_t colon = v.find(':');
@@ -190,15 +195,14 @@ int main(int argc, char** argv) {
     }
   }
   if (pos.size() != 3)
-    die("usage: engram_pack <checkpoint-dir> <out-dir> <rank 0-%d> [--layer L] [--rows A:B]\n"
-        "  writes <out-dir>/engram-l<L>-r<rank>of%d.bin for each Engram layer (or, with --rows, the header and\n"
-        "  the records [A, B) of the rank's range, to engram-l<L>-r<rank>of%d.rows<A>-<B>.bin)",
-        kWorld - 1, kWorld, kWorld);
+    die("usage: engram_pack <checkpoint-dir> <out-dir> <rank 0-W-1> [--world W] [--layer L] [--rows A:B]\n"
+        "  writes <out-dir>/engram-l<L>-r<rank>of<W>.bin for each Engram layer (default W=%d)",
+        kWorld);
   const std::string out_dir = pos[1];
   const uint64_t rank = number(pos[2].c_str(), "the rank");
-  if (rank >= uint64_t(kWorld)) die("engram_pack: rank %llu: the ranks are 0-%d", (unsigned long long)rank, kWorld - 1);
+  if (rank >= world) die("engram_pack: rank %llu: the ranks are 0-%llu", (unsigned long long)rank, (unsigned long long)(world - 1));
 
-  const dsw::Checkpoint ck = dsw::Checkpoint::open(pos[0]);
+  const dsw::Checkpoint ck = dsw::Checkpoint::open(pos[0], false);
   std::map<uint64_t, Table> all = tables(ck);
   if (only_layer >= 0 && !all.count(uint64_t(only_layer)))
     die("engram_pack: the checkpoint has no Engram table at layer %lld", only_layer);
@@ -212,9 +216,9 @@ int main(int argc, char** argv) {
   uint64_t need = 0;
   for (const auto& [layer, tb] : all) {
     if (only_layer >= 0 && layer != uint64_t(only_layer)) continue;
-    const uint64_t lo = tb.rows * rank / kWorld, hi = tb.rows * (rank + 1) / kWorld;
+    const uint64_t lo = tb.rows * rank / world, hi = tb.rows * (rank + 1) / world;
     std::string name = out_dir + "/engram-l" + std::to_string(layer) + "-r" + std::to_string(rank) + "of" +
-                       std::to_string(kWorld);
+                       std::to_string(world);
     uint64_t first = 0, last = hi - lo;
     if (window) {
       if (wb > hi - lo)

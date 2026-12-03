@@ -451,9 +451,10 @@ Args parse(int argc, char** argv) {
   if (a.rank < 0)
     die("cannot tell this box's rank: its hostname is no RANK<r>_HOSTNAME in the fleet file %s; pass --rank",
         fl.file.c_str());
-  if (a.rank > 3) die("--rank %d: the ring's ranks are 0-3", a.rank);
+  if (a.rank >= fl.world) die("--rank %d: the ring's ranks are 0-%d", a.rank, fl.world - 1);
   const comm::RankAddr& me = fl.rank[a.rank];
   const std::string r = std::to_string(a.rank);
+  const std::string w_str = std::to_string(fl.world);
   // a path flag's value, else the fleet's: {rank} is this rank, a leading ~/ this box's home (the same
   // arguments then name each rank's own files)
   auto path = [&](std::string& v, const std::string& value, const char* key, const char* flag) {
@@ -466,8 +467,8 @@ Args parse(int argc, char** argv) {
     path(a.hashmap, me.hashmap, "HASHMAP", "--hashmap");
     std::string dir = me.engram;
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
-    path(a.shard[0], dir.empty() ? "" : dir + "/engram-l1-r" + r + "of4.bin", "ENGRAM", "--shard1");
-    path(a.shard[1], dir.empty() ? "" : dir + "/engram-l14-r" + r + "of4.bin", "ENGRAM", "--shard14");
+    path(a.shard[0], dir.empty() ? "" : dir + "/engram-l1-r" + r + "of" + w_str + ".bin", "ENGRAM", "--shard1");
+    path(a.shard[1], dir.empty() ? "" : dir + "/engram-l14-r" + r + "of" + w_str + ".bin", "ENGRAM", "--shard14");
   }
   if (a.mode == "serve") path(a.disk_dir, me.spill, "SPILL", "--disk-dir");
   a.engram_read_batch = me.engram_read_batch;
@@ -608,7 +609,7 @@ int main(int argc, char** argv) {
   }
   std::printf("rank %d: ring up after %.1f s\n", a.rank, now_s() - t0);
   // 3. weights (the DSpark blocks with --spec)
-  dsw::WeightFile wf(a.weights, a.rank, comm::kRanks);  // refuses another rank's file
+  dsw::WeightFile wf(a.weights, a.rank, ring.world());  // refuses another rank's file
   dsw::LoadOptions lo;
   lo.threads = a.threads;
   lo.select = [&a](const dsw::DeviceTensor& t) {
@@ -627,7 +628,7 @@ int main(int argc, char** argv) {
   // stay the model's. Drafts change the speed, never the tokens.
   std::unique_ptr<dsw::WeightFile> dwf;
   if (a.spec && !a.draft_weights.empty()) {
-    dwf = std::make_unique<dsw::WeightFile>(a.draft_weights, a.rank, comm::kRanks);
+    dwf = std::make_unique<dsw::WeightFile>(a.draft_weights, a.rank, ring.world());
     dsw::LoadOptions dlo;
     dlo.threads = a.threads;
     dlo.select = [](const dsw::DeviceTensor& t) { return t.name.rfind("mtp.", 0) == 0; };
@@ -661,13 +662,16 @@ int main(int argc, char** argv) {
   // 5. the prefill path's buffers and gathered weights now, not on the first request (serve, and the
   // modes that prefill through it with --big); every rank's free device memory afterwards goes to
   // rank 0's log
+  const int W = ring.world();
   if (a.mode == "serve" || (a.big && a.mode != "prefill" && a.mode != "bench")) {
     const uint64_t mine = m.prefill_init(ring);
-    uint64_t all[4];
+    uint64_t all[4] = {};
     ring.allgather_host(&mine, all, sizeof mine);
-    if (a.rank == 0)
-      std::printf("free device memory after the prefill buffers, ranks 0-3: %.2f %.2f %.2f %.2f GiB\n",
-                  all[0] / 1073741824.0, all[1] / 1073741824.0, all[2] / 1073741824.0, all[3] / 1073741824.0);
+    if (a.rank == 0) {
+      std::printf("free device memory after the prefill buffers, ranks 0-%d:", W - 1);
+      for (int r = 0; r < W; ++r) std::printf(" %.2f", all[r] / 1073741824.0);
+      std::printf(" GiB\n");
+    }
   }
   // 6. serve: nothing takes device memory after startup (DESIGN.md's hardening list: CUDA takes only free
   // pages, and the page cache grows into them). The spec step's graphs of every context bucket first, then
@@ -700,24 +704,27 @@ int main(int argc, char** argv) {
       if (!why.empty()) std::printf("rank %d: kept sessions: none reused (%s)\n", a.rank, why.c_str());
       const uint64_t mine[3] = {std::min<uint64_t>((uint64_t)(a.disk_gib * gib), fr > margin ? fr - margin : 0), gen,
                                 kbytes};
-      uint64_t all[4][3];
+      uint64_t all[4][3] = {};
       ring.allgather_host(mine, all, sizeof mine);
       uint64_t bytes = mine[0];
       bool reuse = gen != 0;
-      for (const auto& x : all) bytes = std::min(bytes, x[0]), reuse = reuse && x[1] == gen && x[2] == kbytes;
+      for (int r = 0; r < W; ++r) bytes = std::min(bytes, all[r][0]), reuse = reuse && all[r][1] == gen && all[r][2] == kbytes;
       reuse = reuse && kbytes <= bytes;
       if (reuse) bytes = kbytes;
       if (bytes >= (1ull << 30)) m.state_disk(disk_base, bytes, 512ull << 20, reuse, id);
-      std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space less 32 GiB, ranks 0-3: "
-                  "%.0f %.0f %.0f %.0f GiB)\n", m.state_disk_capacity() / gib,
-                  m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)", a.disk_gib, all[0][0] / gib,
-                  all[1][0] / gib, all[2][0] / gib, all[3][0] / gib);
-      if (a.rank == 0)
-        std::printf("kept sessions: %s (generations of ranks 0-3: %016llx %016llx %016llx %016llx; the run id %016llx "
-                    "in %.1f ms, this rank's index checked in %.1f ms)\n",
+      std::printf("session store's disk tier: %.1f GiB in %s (at most %.1f; free space less 32 GiB, ranks 0-%d:",
+                  m.state_disk_capacity() / gib, m.state_disk_capacity() ? m.state_disk_path().c_str() : "(none)",
+                  a.disk_gib, W - 1);
+      for (int r = 0; r < W; ++r) std::printf(" %.0f", all[r][0] / gib);
+      std::printf(" GiB)\n");
+      if (a.rank == 0) {
+        std::printf("kept sessions: %s (generations of ranks 0-%d:",
                     reuse && m.state_disk_capacity() ? "the files of the last planned stop are reused" : "none, a clean start",
-                    (unsigned long long)all[0][1], (unsigned long long)all[1][1], (unsigned long long)all[2][1],
-                    (unsigned long long)all[3][1], (unsigned long long)id, 1e3 * (tk1 - tk0), 1e3 * (tk2 - tk1));
+                    W - 1);
+        for (int r = 0; r < W; ++r) std::printf(" %016llx", (unsigned long long)all[r][1]);
+        std::printf("; the run id %016llx in %.1f ms, this rank's index checked in %.1f ms)\n",
+                    (unsigned long long)id, 1e3 * (tk1 - tk0), 1e3 * (tk2 - tk1));
+      }
     }
     if (!m.state_disk_capacity()) {  // no disk tier: nothing kept stays
       std::error_code ec;
@@ -731,20 +738,20 @@ int main(int argc, char** argv) {
     const size_t cache = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
     const uint64_t mine[3] = {dfree, avail,
                               std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0)};
-    uint64_t all[4][3];
+    uint64_t all[4][3] = {};
     ring.allgather_host(mine, all, sizeof mine);
     uint64_t pool = (uint64_t)(a.session_gib * gib);
-    for (const auto& r : all) pool = std::min(pool, r[2]);
+    for (int r = 0; r < W; ++r) pool = std::min(pool, all[r][2]);
     m.state_reserve(pool);
     if (a.rank == 0) {
       std::printf("session store: %.2f GiB on every rank (at most %.1f; free device / available host memory before "
-                  "it, ranks 0-3:", m.state_capacity() / gib, a.session_gib);
-      for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
+                  "it, ranks 0-%d:", m.state_capacity() / gib, a.session_gib, W - 1);
+      for (int r = 0; r < W; ++r) std::printf(" %.2f / %.2f", all[r][0] / gib, all[r][1] / gib);
       std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
     }
   }
   ring.barrier();
-  pin_self(15);
+  pin_self(sysconf(_SC_NPROCESSORS_ONLN) > 15 ? 15 : 11);
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
 
   Watchdog wd(a.step_timeout_s, ring);

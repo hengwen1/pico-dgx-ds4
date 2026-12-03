@@ -1,5 +1,5 @@
 // Device helpers shared by the decode kernels: block-scaled MMA wrappers, format conversions and
-// the reference's activation quantisation. GB10 only (compute_121a / sm_121a).
+// the reference's activation quantisation. Supports Thor (sm_110a) and GB10 (sm_121a).
 #pragma once
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -9,27 +9,83 @@
 
 namespace dsk {
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1100
+__device__ __forceinline__ uint32_t e4m3x2_to_f16x2_raw(uint32_t v) {
+  uint32_t r;
+  asm("{.reg .b16 lo; cvt.u16.u32 lo, %1; cvt.rn.f16x2.e4m3x2 %0, lo;}" : "=r"(r) : "r"(v));
+  return r;
+}
+__device__ __forceinline__ uint32_t e2m1x2_to_f16x2_raw(uint32_t v) {
+  uint32_t r;
+  asm("{.reg .b8 lo; cvt.u8.u32 lo, %1; cvt.rn.f16x2.e2m1x2 %0, lo;}" : "=r"(r) : "r"(v));
+  return r;
+}
+__device__ __forceinline__ void apply_ue8m0_scale(float d[4], const float acc[4], uint32_t sfa, uint32_t sfb) {
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const uint32_t sa0 = __shfl_sync(0xffffffffu, sfa, g * 4) & 0xFFu;
+  const uint32_t sa1 = __shfl_sync(0xffffffffu, sfa, g * 4 + 1) & 0xFFu;
+  const uint32_t sb0 = __shfl_sync(0xffffffffu, sfb, (2 * t) * 4) & 0xFFu;
+  const uint32_t sb1 = __shfl_sync(0xffffffffu, sfb, (2 * t + 1) * 4) & 0xFFu;
+  const float fa0 = sa0 ? __uint_as_float(sa0 << 23) : 0x1p-127f;
+  const float fa1 = sa1 ? __uint_as_float(sa1 << 23) : 0x1p-127f;
+  const float fb0 = sb0 ? __uint_as_float(sb0 << 23) : 0x1p-127f;
+  const float fb1 = sb1 ? __uint_as_float(sb1 << 23) : 0x1p-127f;
+  d[0] = fmaf(acc[0], fa0 * fb0, d[0]);
+  d[1] = fmaf(acc[1], fa0 * fb1, d[1]);
+  d[2] = fmaf(acc[2], fa1 * fb0, d[2]);
+  d[3] = fmaf(acc[3], fa1 * fb1, d[3]);
+}
+#endif
+
 // D += A(16x32, e4m3) * B(32x8, e4m3), one ue8m0 scale per row of A and per column of B.
 // Lane (g = lane>>2, t = lane&3): a0 = A[g][4t..], a1 = A[g+8][4t..], a2 = A[g][16+4t..],
 // a3 = A[g+8][16+4t..]; b0 = B[col g][4t..], b1 = B[col g][16+4t..]; d = C[g][2t,2t+1], C[g+8][2t,2t+1].
 // sfa is the scale of A row g + 8*(lane&1), sfb that of B column g (selectors 0).
 __device__ __forceinline__ void mma_e4m3_e4m3(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                               uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1100
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+      : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  apply_ue8m0_scale(d, acc, sfa, sfb);
+#else
   asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
       "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0),
         "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+#endif
 }
 
-// Same with B in e2m1 (one value per byte, in bits 5:2).
+// Same with B in e2m1 (on sm_121a: one value per byte in bits 5:2 via e2m1x4_expand; on sm_110a: packed 4 nibbles).
 __device__ __forceinline__ void mma_e4m3_e2m1(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                               uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1100
+  const uint32_t fa0_0 = e4m3x2_to_f16x2_raw(a0), fa0_1 = e4m3x2_to_f16x2_raw(a0 >> 16);
+  const uint32_t fa1_0 = e4m3x2_to_f16x2_raw(a1), fa1_1 = e4m3x2_to_f16x2_raw(a1 >> 16);
+  const uint32_t fa2_0 = e4m3x2_to_f16x2_raw(a2), fa2_1 = e4m3x2_to_f16x2_raw(a2 >> 16);
+  const uint32_t fa3_0 = e4m3x2_to_f16x2_raw(a3), fa3_1 = e4m3x2_to_f16x2_raw(a3 >> 16);
+  const uint32_t fb0_0 = e2m1x2_to_f16x2_raw(b0), fb0_1 = e2m1x2_to_f16x2_raw(b0 >> 8);
+  const uint32_t fb1_0 = e2m1x2_to_f16x2_raw(b1), fb1_1 = e2m1x2_to_f16x2_raw(b1 >> 8);
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+      : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+      : "r"(fa0_0), "r"(fa1_0), "r"(fa2_0), "r"(fa3_0), "r"(fb0_0), "r"(fb1_0));
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+      : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+      : "r"(fa0_1), "r"(fa1_1), "r"(fa2_1), "r"(fa3_1), "r"(fb0_1), "r"(fb1_1));
+  apply_ue8m0_scale(d, acc, sfa, sfb);
+#else
   asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
       "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0),
         "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+#endif
 }
 
 // D += A(16x16, bf16) * B(16x8, bf16). a0 = A[g][2t,2t+1], a1 = A[g+8][..], a2 = A[g][2t+8,2t+9],
@@ -41,10 +97,14 @@ __device__ __forceinline__ void mma_bf16(float d[4], uint32_t a0, uint32_t a1, u
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// Four packed e2m1 nibbles (16 bits, low nibble first) -> four bytes with the value in bits 5:2.
+// Four packed e2m1 nibbles (16 bits, low nibble first) -> format expected by mma_e4m3_e2m1.
 __device__ __forceinline__ uint32_t e2m1x4_expand(uint32_t v16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1100
+  return v16;
+#else
   uint32_t p = __byte_perm(v16, 0, 0x1100);  // bytes: b0 b0 b1 b1
   return ((p << 2) & 0x003C003Cu) | ((p >> 2) & 0x3C003C00u);
+#endif
 }
 
 // ue8m0 byte -> 2^(e-127) as fp32 (e >= 1).

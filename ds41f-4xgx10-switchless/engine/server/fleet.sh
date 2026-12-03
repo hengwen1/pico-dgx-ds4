@@ -9,8 +9,11 @@ FLEET=${FLEET:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/fleet/homelab
 fleet_load() {
   local f=$1 line n=0 key val k v
   local skip='^[[:blank:]]*(#.*)?$' re='^([A-Z][A-Z0-9_]*)=([A-Za-z0-9._/~:,@+%{}-]*)([[:blank:]]+(#.*)?)?$'
-  local known='^(GID_INDEX|NEXT_DEV[01]|PREV_DEV[01]|BIN_DIR|LOG_DIR|SERVICE_DIR|RING_LOCK|RANK[0-3]_(NAME|HOSTNAME|SSH|NEXT_IP[01]|PREV_IP[01]|WEIGHTS|HASHMAP|ENGRAM|ENGRAM_READ_BATCH|SPILL))$'
+  local known='^(WORLD|TRANSPORT|MGBE_PORTS|GID_INDEX|NEXT_DEV[01]|PREV_DEV[01]|BIN_DIR|LOG_DIR|SERVICE_DIR|RING_LOCK|RANK[0-3]_(NAME|HOSTNAME|SSH|NEXT_IP[01]|PREV_IP[01]|WEIGHTS|HASHMAP|ENGRAM|ENGRAM_READ_BATCH|SPILL))$'
   local -A seen=()
+  FLEET_WORLD=4
+  FLEET_TRANSPORT=ibv
+  FLEET_MGBE_PORTS=0,1,2,3
   if [ ! -r "$f" ] || [ -d "$f" ]; then
     echo "fleet: cannot read the fleet file $f (FLEET=FILE)" >&2
     return 1
@@ -35,14 +38,22 @@ fleet_load() {
     seen[$key]=$n
     printf -v "FLEET_$key" '%s' "$val"
   done < "$f"
-  for k in BIN_DIR LOG_DIR SERVICE_DIR RING_LOCK RANK1_SSH RANK2_SSH RANK3_SSH; do
+  local req=(BIN_DIR LOG_DIR SERVICE_DIR RING_LOCK)
+  FLEET_WORKERS=()
+  for ((r = 1; r < FLEET_WORLD; r++)); do
+    req+=("RANK${r}_SSH")
+  done
+  for k in "${req[@]}"; do
     v="FLEET_$k"
     if [ -z "${!v:-}" ]; then
       echo "fleet: $f: no $k" >&2
       return 1
     fi
   done
-  FLEET_WORKERS=("$FLEET_RANK1_SSH" "$FLEET_RANK2_SSH" "$FLEET_RANK3_SSH")
+  for ((r = 1; r < FLEET_WORLD; r++)); do
+    v="FLEET_RANK${r}_SSH"
+    FLEET_WORKERS+=("${!v}")
+  done
 }
 
 # fleet_get KEY: a key's value as written ("" if the file has none), for keys made from a rank:
@@ -85,5 +96,5 @@ fleet_model_files() {
   e=$(fleet_rank "$(fleet_get "RANK${1}_ENGRAM")" "$1")
   [ -z "$w" ] || printf "'%s' " "$w"
   [ -z "$h" ] || printf "'%s' " "$h"
-  [ -z "$e" ] || printf "'%s' '%s' " "$e/engram-l1-r${1}of4.bin" "$e/engram-l14-r${1}of4.bin"
+  [ -z "$e" ] || printf "'%s' '%s' " "$e/engram-l1-r${1}of${FLEET_WORLD}.bin" "$e/engram-l14-r${1}of${FLEET_WORLD}.bin"
 }

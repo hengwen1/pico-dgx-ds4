@@ -44,9 +44,14 @@ Fleet read_fleet(const std::string& file) {
         file.c_str());
   Fleet F;
   F.file = file;
-  std::string gid, unused[4], read_batch[kRanks];
-  std::map<std::string, std::string*> keys = {{"GID_INDEX", &gid},      {"BIN_DIR", &unused[0]},
-                                              {"LOG_DIR", &unused[1]},  {"SERVICE_DIR", &unused[2]},
+  std::string gid, world_s, transport_s, mgbe_ports_s, unused[4], read_batch[kRanks];
+  std::map<std::string, std::string*> keys = {{"GID_INDEX", &gid},
+                                              {"WORLD", &world_s},
+                                              {"TRANSPORT", &transport_s},
+                                              {"MGBE_PORTS", &mgbe_ports_s},
+                                              {"BIN_DIR", &unused[0]},
+                                              {"LOG_DIR", &unused[1]},
+                                              {"SERVICE_DIR", &unused[2]},
                                               {"RING_LOCK", &unused[3]}};
   for (int d = 0; d < kDomains; d++) {
     keys["NEXT_DEV" + std::to_string(d)] = &F.next_dev[d];
@@ -95,21 +100,42 @@ Fleet read_fleet(const std::string& file) {
   auto need = [&](const std::string& key, const std::string& val) {
     if (val.empty()) die("comm: %s: no %s", file.c_str(), key.c_str());
   };
-  need("GID_INDEX", gid);
   char* end = nullptr;
-  const long g = std::strtol(gid.c_str(), &end, 10);
-  if (*end || g < 0 || g > 255) die("comm: %s: GID_INDEX=%s is not an index", file.c_str(), gid.c_str());
-  F.gid_index = (int)g;
-  for (int d = 0; d < kDomains; d++) {
-    need("NEXT_DEV" + std::to_string(d), F.next_dev[d]);
-    need("PREV_DEV" + std::to_string(d), F.prev_dev[d]);
+  if (!world_s.empty()) {
+    const long w = std::strtol(world_s.c_str(), &end, 10);
+    if (*end || (w != 2 && w != 4)) die("comm: %s: WORLD=%s must be 2 or 4", file.c_str(), world_s.c_str());
+    F.world = (int)w;
   }
-  for (int r = 0; r < kRanks; r++) {
+  if (!transport_s.empty()) {
+    if (transport_s != "ibv" && transport_s != "mgbe_zc")
+      die("comm: %s: TRANSPORT=%s must be ibv or mgbe_zc", file.c_str(), transport_s.c_str());
+    F.transport = transport_s;
+  }
+  if (!mgbe_ports_s.empty()) F.mgbe_ports = mgbe_ports_s;
+
+  const bool is_mgbe = F.transport == "mgbe_zc";
+  if (!is_mgbe) {
+    need("GID_INDEX", gid);
+    const long g = std::strtol(gid.c_str(), &end, 10);
+    if (*end || g < 0 || g > 255) die("comm: %s: GID_INDEX=%s is not an index", file.c_str(), gid.c_str());
+    F.gid_index = (int)g;
+    for (int d = 0; d < kDomains; d++) {
+      need("NEXT_DEV" + std::to_string(d), F.next_dev[d]);
+      need("PREV_DEV" + std::to_string(d), F.prev_dev[d]);
+    }
+  }
+  for (int r = 0; r < F.world; r++) {
     RankAddr& R = F.rank[r];
     const std::string p = "RANK" + std::to_string(r) + "_";
-    for (int d = 0; d < kDomains; d++) {
-      need(p + "NEXT_IP" + std::to_string(d), R.next_ip[d]);
-      need(p + "PREV_IP" + std::to_string(d), R.prev_ip[d]);
+    if (is_mgbe) {
+      if (R.prev_ip[0].empty() && !R.next_ip[0].empty()) R.prev_ip[0] = R.next_ip[0];
+      if (R.next_ip[0].empty() && !R.prev_ip[0].empty()) R.next_ip[0] = R.prev_ip[0];
+      need(p + "PREV_IP0", R.prev_ip[0]);
+    } else {
+      for (int d = 0; d < kDomains; d++) {
+        need(p + "NEXT_IP" + std::to_string(d), R.next_ip[d]);
+        need(p + "PREV_IP" + std::to_string(d), R.prev_ip[d]);
+      }
     }
     if (R.name.empty()) R.name = "rank " + std::to_string(r);
     if (!read_batch[r].empty()) {

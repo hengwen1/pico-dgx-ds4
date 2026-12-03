@@ -373,8 +373,12 @@ void launch_fp8_rg(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs
 // with no waves. Per tile the slices' partial sums meet in shared memory (two buffers, one barrier
 // per tile) and are added in slice order: the outputs are k_gemv_fp8's with the same wk, bit for bit.
 constexpr int kRingS[] = {16, 12, 8, 4};  // ring depths instantiated, deepest first
+#ifdef DSGB10_SM110
+constexpr size_t kRingBudget = 192 * 1024;  // Thor: 228 KiB SMEM/SM (leaves 36 KiB for hc_project)
+#else
 constexpr size_t kRingBudget = 80 * 1024;  // the auto ring's shared memory per CTA: hc_project's 16 KB
                                            // still fits beside it on the SM
+#endif
 
 size_t fp8p_smem(int S, int wk, int M, int K, bool norm) {
   return (size_t)wk * S * 516 + (size_t)2 * wk * 64 * sizeof(float) +
@@ -577,12 +581,22 @@ int sm_count() {
   return n;
 }
 
+int max_optin_smem() {
+  static const int n = [] {
+    int d = 0, c = 0;
+    CUDA_CHECK(cudaGetDevice(&d));
+    CUDA_CHECK(cudaDeviceGetAttribute(&c, cudaDevAttrMaxSharedMemoryPerBlockOptin, d));
+    return c > 0 ? c : 99 * 1024;
+  }();
+  return n;
+}
+
 template <int S, bool NORM>
 void launch_fp8p(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, int K, int wk, int ctas, size_t smem,
                  bool pdl, const NormIn& nin, cudaStream_t st) {
   static bool attr = false;
   if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8p<S, NORM>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024));
+    CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8p<S, NORM>, cudaFuncAttributeMaxDynamicSharedMemorySize, max_optin_smem()));
     CUDA_CHECK(cudaFuncSetAttribute(k_gemv_fp8p<S, NORM>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared));
     attr = true;
@@ -607,7 +621,7 @@ bool persist_fp8(const uint8_t* xq, const uint8_t* xs, int M, const Segs& segs, 
     if (S == 0) S = 4;
   }
   const size_t smem = fp8p_smem(S, wk, M, K, NORM);
-  if (smem > 99 * 1024) return false;
+  if (smem > (size_t)max_optin_smem()) return false;
   if (wk > 16 || wk > K / 64) die("gemv_fp8: persistent kernel, wk=%d S=%d", wk, S);
   switch (S) {
     case 16: launch_fp8p<16, NORM>(xq, xs, M, segs, K, wk, ctas, smem, cfg.pdl, nin, st); break;

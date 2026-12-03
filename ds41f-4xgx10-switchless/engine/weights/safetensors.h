@@ -41,7 +41,8 @@ struct Checkpoint {
   std::unordered_map<std::string, SrcTensor> tensors;
 
   // Parses every *.safetensors header in `dir` and cross-checks model.safetensors.index.json.
-  static Checkpoint open(const std::string& dir);
+  // When strict_index is false, shards may be a subset of the index (e.g. Engram-only shards 47-48).
+  static Checkpoint open(const std::string& dir, bool strict_index = true);
   const SrcTensor& at(const std::string& name) const;  // dies if missing
 };
 

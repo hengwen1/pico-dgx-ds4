@@ -11,6 +11,7 @@ add_library(dsk_kernels STATIC
   prefill_index.cu
   prefill_comp.cu
   prefill_mhc.cu
+  exl3.cu
 )
 target_include_directories(dsk_kernels PUBLIC ${CMAKE_SOURCE_DIR})
 
@@ -31,3 +32,7 @@ target_link_libraries(bench_chain dsk_kernels dsattn)
 # lossless weight compression benches (docs/engine.md; stack5.md): bench only
 add_executable(bench_wcomp tests/bench_wcomp.cu)
 target_link_libraries(bench_wcomp dsk_kernels)
+
+# EXL3 mul1 trellis accuracy and Thor benchmark suite
+add_executable(test_exl3 tests/test_exl3.cu)
+target_link_libraries(test_exl3 dsk_kernels dsw_host)

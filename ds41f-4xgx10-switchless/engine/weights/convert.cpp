@@ -64,7 +64,7 @@ class GpuTiler {
   void init(const std::vector<OutTensor>& ts) {
     uint64_t big = 0, small = 0;
     for (auto& o : ts) {
-      if (o.layout == Layout::Natural) continue;
+      if (o.layout == Layout::Natural || o.layout == Layout::EXL3) continue;
       TileGeom g = geom_of(o);
       if (o.layout != Layout::L3) big = std::max(big, o.bytes);
       else big = std::max(big, g.rows * g.k / 2), small = std::max(small, g.rows * g.k / 32);
@@ -255,7 +255,7 @@ int main(int argc, char** argv) {
           }
           woa_scales++;
         }
-        if (o.layout != Layout::Natural) {
+        if (o.layout != Layout::Natural && o.layout != Layout::EXL3) {
           tiler.run(o, b.p);
           tiled += o.bytes;
         }

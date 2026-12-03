@@ -25,7 +25,8 @@ namespace {
 
 bool left_out(const std::string& n) {  // what the file deliberately omits
   return n.rfind("vision.", 0) == 0 || n.rfind("aligner.", 0) == 0 || n.rfind("image_", 0) == 0 ||
-         n.find(".engram.embed.") != std::string::npos;
+         n.find(".engram.embed.") != std::string::npos ||
+         (n.size() >= 5 && n.compare(n.size() - 5, 5, ".mul1") == 0);
 }
 
 std::string expand(const char* tmpl, int e) {
@@ -56,7 +57,9 @@ void expected(const TocEntry& te, const SrcTensor& src, int rank, int world, int
       break;
     }
     case SliceKind::Cols: {
-      uint64_t c = src.shape[1] / world * eb;
+      uint64_t stride = eb;
+      for (size_t i = 2; i < src.shape.size(); i++) stride *= src.shape[i];
+      uint64_t c = src.shape[1] / world * stride;
       for (uint64_t r = 0; r < R; r++)
         out.insert(out.end(), whole.begin() + r * rb + c * rank, whole.begin() + r * rb + c * rank + c);
       break;
@@ -65,6 +68,21 @@ void expected(const TocEntry& te, const SrcTensor& src, int rank, int world, int
       uint64_t seg = R / te.nseg, n = seg / world;
       for (uint32_t s = 0; s < te.nseg; s++)
         out.insert(out.end(), whole.begin() + (s * seg + n * rank) * rb, whole.begin() + (s * seg + n * rank + n) * rb);
+      break;
+    }
+    case SliceKind::ColsSeg: {
+      uint64_t stride = eb;
+      for (size_t i = 2; i < src.shape.size(); i++) stride *= src.shape[i];
+      uint64_t seg = src.shape[1] / te.nseg, nc = seg / world;
+      for (uint64_t r = 0; r < R; r++)
+        for (uint32_t s = 0; s < te.nseg; s++) {
+          uint64_t off = r * rb + (s * seg + nc * rank) * stride;
+          out.insert(out.end(), whole.begin() + off, whole.begin() + off + nc * stride);
+        }
+      break;
+    }
+    case SliceKind::RankSlice: {
+      out = std::move(whole);
       break;
     }
     default: die("%s: unknown slice kind %u", te.name, te.kind);
@@ -127,7 +145,7 @@ int main(int argc, char** argv) {
     expect_off += align_up(e.bytes);
     TileGeom g;
     std::string why;
-    if (e.layout > uint32_t(Layout::L3) || (h.version < 2 && e.layout != 0)) die("%s: layout %u", e.name, e.layout);
+    if (e.layout > uint32_t(Layout::EXL3) || (h.version < 2 && e.layout != 0)) die("%s: layout %u", e.name, e.layout);
     if (Layout(e.layout) != Layout::Natural && !tile_geom(Layout(e.layout), DType(e.dtype), e.ndim, e.shape, g, &why))
       die("%s: layout %s does not apply: %s", e.name, layout_name(Layout(e.layout)), why.c_str());
   }
@@ -140,11 +158,14 @@ int main(int argc, char** argv) {
     for (auto& s : ck.shards) sfd.push_back(open_or_die(s, O_RDONLY | O_DIRECT));
     // every text-model tensor is referenced exactly once
     std::multiset<std::string> used;
-    for (auto& e : toc)
-      for (uint32_t k = 0; k < std::max(1u, e.nstack); k++) used.insert(expand(e.source, int(k)));
+    for (auto& e : toc) {
+      int base_k = SliceKind(e.kind) == SliceKind::RankSlice ? int(h.rank * e.nstack) : 0;
+      for (uint32_t k = 0; k < std::max(1u, e.nstack); k++) used.insert(expand(e.source, base_k + int(k)));
+    }
     size_t expected_n = 0;
     for (auto& [name, t] : ck.tensors) {
       if (left_out(name) || (subset && !used.count(name))) continue;
+      if (name.find(".attn.wo_a.slice.") != std::string::npos && !used.count(name)) continue;  // other ranks' slices
       expected_n++;
       if (used.count(name) != 1) die("%s is referenced %zu times", name.c_str(), used.count(name));
     }
@@ -177,7 +198,7 @@ int main(int argc, char** argv) {
       }
       if (ok && !crc_only) {
         const uint8_t* got = data.p;  // the natural bytes
-        if (Layout(e.layout) != Layout::Natural) {
+        if (Layout(e.layout) != Layout::Natural && Layout(e.layout) != Layout::EXL3) {
           TileGeom g;
           tile_geom(Layout(e.layout), DType(e.dtype), e.ndim, e.shape, g, nullptr);
           nat.resize(e.bytes);
@@ -187,8 +208,9 @@ int main(int argc, char** argv) {
         }
         uint32_t ns = std::max(1u, e.nstack);
         uint64_t per = e.bytes / ns;
+        int base_k = SliceKind(e.kind) == SliceKind::RankSlice ? int(h.rank * ns) : 0;
         for (uint32_t k = 0; k < ns && ok; k++) {
-          const SrcTensor& src = ck.at(expand(e.source, int(k)));
+          const SrcTensor& src = ck.at(expand(e.source, base_k + int(k)));
           expected(e, src, int(h.rank), int(h.world), sfd[src.shard], ck.shard_bytes[src.shard], exp, scratch);
           if (exp.size() != per) {
             ok = false;

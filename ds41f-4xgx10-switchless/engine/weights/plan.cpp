@@ -12,7 +12,7 @@ namespace dsw {
 
 namespace {
 
-enum class Rule { Skip, Rep, Rows, Cols, RowsSeg5 };
+enum class Rule { Skip, Rep, Rows, Cols, RowsSeg5, ColsSeg5, RankSlice };
 
 struct Entry {
   const char* name;
@@ -20,7 +20,7 @@ struct Entry {
   Layout layout = Layout::Natural;  // byte layout in the file (dsw.h); scales of L1/L2 tensors stay natural
 };
 
-constexpr Layout L1 = Layout::L1, L2 = Layout::L2, L3 = Layout::L3;
+constexpr Layout L1 = Layout::L1, L2 = Layout::L2, L3 = Layout::L3, EXL3 = Layout::EXL3;
 
 // The partition and the layouts. Keys are normalised names (every numeric component is N). Every
 // tensor in the checkpoint must match exactly one key, so nothing is dropped or duplicated by
@@ -28,6 +28,10 @@ constexpr Layout L1 = Layout::L1, L2 = Layout::L2, L3 = Layout::L3;
 const Entry kGlobal[] = {
     {"embed.weight", Rule::Rep},  // replicated: a lookup reads one 10 KiB row, so no collective is needed
     {"head.weight", Rule::Rows, L2},  // vocab split, 32,320 rows per rank
+    {"head.trellis", Rule::Cols, EXL3},  // EXL3 [K/16, N/16, 16*bpw]: split output N along dim 1
+    {"head.suh", Rule::Rep},
+    {"head.svh", Rule::Rows},
+    {"head.mul1", Rule::Skip},
     {"norm.weight", Rule::Rep},
     {"image_start", Rule::Skip},  // vision is not planned
     {"image_end", Rule::Skip},
@@ -38,19 +42,39 @@ const Entry kGlobal[] = {
 const Entry kBlock[] = {
     {"attn_norm.weight", Rule::Rep},
     {"ffn_norm.weight", Rule::Rep},
-    {"attn.attn_sink", Rule::Rows},  // heads 16r .. 16r+15
+    {"attn.attn_sink", Rule::Rows},  // heads 16r .. 16r+15 (TP=4) or 32r .. 32r+31 (TP=2)
     {"attn.wq_a.weight", Rule::Rows, L1},  // split by output, all-gathered with wkv
     {"attn.wq_a.scale", Rule::Rows},
+    {"attn.wq_a.trellis", Rule::Cols, EXL3},
+    {"attn.wq_a.suh", Rule::Rep},
+    {"attn.wq_a.svh", Rule::Rows},
+    {"attn.wq_a.mul1", Rule::Skip},
     {"attn.q_norm.weight", Rule::Rep},
     {"attn.wkv.weight", Rule::Rows, L1},
     {"attn.wkv.scale", Rule::Rows},
+    {"attn.wkv.trellis", Rule::Cols, EXL3},
+    {"attn.wkv.suh", Rule::Rep},
+    {"attn.wkv.svh", Rule::Rows},
+    {"attn.wkv.mul1", Rule::Skip},
     {"attn.kv_norm.weight", Rule::Rep},
     {"attn.wq_b.weight", Rule::Rows, L1},  // heads 16r .. 16r+15
     {"attn.wq_b.scale", Rule::Rows},
+    {"attn.wq_b.trellis", Rule::Cols, EXL3},
+    {"attn.wq_b.suh", Rule::Rep},
+    {"attn.wq_b.svh", Rule::Rows},
+    {"attn.wq_b.mul1", Rule::Skip},
     {"attn.wo_a.weight", Rule::Rows, L1},  // groups 2r, 2r+1 (the same heads); scales checked <= 134
     {"attn.wo_a.scale", Rule::Rows},
+    {"attn.wo_a.slice.N.trellis", Rule::RankSlice, EXL3},  // 8 head-group slices; rank r owns [r*(8/world), +8/world)
+    {"attn.wo_a.slice.N.suh", Rule::RankSlice},
+    {"attn.wo_a.slice.N.svh", Rule::RankSlice},
+    {"attn.wo_a.slice.N.mul1", Rule::Skip},
     {"attn.wo_b.weight", Rule::Cols, L1},  // the input columns of those two groups; partial sums
     {"attn.wo_b.scale", Rule::Cols},
+    {"attn.wo_b.trellis", Rule::Rows, EXL3},  // EXL3 [K/16, N/16, 16*bpw]: split input K along dim 0
+    {"attn.wo_b.suh", Rule::Rows},
+    {"attn.wo_b.svh", Rule::Rep},
+    {"attn.wo_b.mul1", Rule::Skip},
     // all 24 mixes over copy r of the 4 x 5120 stream: 24 partial dot products and a partial sum of
     // squares per row, all-reduced (25 floats)
     {"hc_attn_fn", Rule::Cols},
@@ -59,39 +83,82 @@ const Entry kBlock[] = {
     {"hc_ffn_base", Rule::Rep},
     {"hc_attn_scale", Rule::Rep},
     {"hc_ffn_scale", Rule::Rep},
-    {"ffn.gate.weight", Rule::Rows, L2},  // a quarter of the expert scores, all-gathered
+    {"ffn.gate.weight", Rule::Rows, L2},  // a fraction of the expert scores, all-gathered (L2 for BF16, Natural for F16)
     {"ffn.gate.bias", Rule::Rep},
     {"ffn.gate.bias_vl", Rule::Rep},
-    {"ffn.shared_experts.w1.weight", Rule::Rows, L1},  // 576 of 2304 intermediate columns
+    {"ffn.shared_experts.w1.weight", Rule::Rows, L1},  // intermediate columns
     {"ffn.shared_experts.w1.scale", Rule::Rows},
+    {"ffn.shared_experts.w1.trellis", Rule::Cols, EXL3},
+    {"ffn.shared_experts.w1.suh", Rule::Rep},
+    {"ffn.shared_experts.w1.svh", Rule::Rows},
+    {"ffn.shared_experts.w1.mul1", Rule::Skip},
     {"ffn.shared_experts.w3.weight", Rule::Rows, L1},
     {"ffn.shared_experts.w3.scale", Rule::Rows},
+    {"ffn.shared_experts.w3.trellis", Rule::Cols, EXL3},
+    {"ffn.shared_experts.w3.suh", Rule::Rep},
+    {"ffn.shared_experts.w3.svh", Rule::Rows},
+    {"ffn.shared_experts.w3.mul1", Rule::Skip},
     {"ffn.shared_experts.w2.weight", Rule::Cols, L1},
     {"ffn.shared_experts.w2.scale", Rule::Cols},
+    {"ffn.shared_experts.w2.trellis", Rule::Rows, EXL3},
+    {"ffn.shared_experts.w2.suh", Rule::Rows},
+    {"ffn.shared_experts.w2.svh", Rule::Rep},
+    {"ffn.shared_experts.w2.mul1", Rule::Skip},
     // tensor-split like the shared expert, stacked per layer by expert id; values and scales tiled
     {"ffn.experts.N.w1.weight", Rule::Rows, L3},
     {"ffn.experts.N.w1.scale", Rule::Rows, L3},
+    {"ffn.experts.N.w1.trellis", Rule::Cols, EXL3},
+    {"ffn.experts.N.w1.suh", Rule::Rep},
+    {"ffn.experts.N.w1.svh", Rule::Rows},
+    {"ffn.experts.N.w1.mul1", Rule::Skip},
     {"ffn.experts.N.w3.weight", Rule::Rows, L3},
     {"ffn.experts.N.w3.scale", Rule::Rows, L3},
+    {"ffn.experts.N.w3.trellis", Rule::Cols, EXL3},
+    {"ffn.experts.N.w3.suh", Rule::Rep},
+    {"ffn.experts.N.w3.svh", Rule::Rows},
+    {"ffn.experts.N.w3.mul1", Rule::Skip},
     {"ffn.experts.N.w2.weight", Rule::Cols, L3},
     {"ffn.experts.N.w2.scale", Rule::Cols, L3},
+    {"ffn.experts.N.w2.trellis", Rule::Rows, EXL3},
+    {"ffn.experts.N.w2.suh", Rule::Rows},
+    {"ffn.experts.N.w2.svh", Rule::Rep},
+    {"ffn.experts.N.w2.mul1", Rule::Skip},
 };
 
 const Entry kLayerOnly[] = {
-    // compressor (layers 2, 8, 14: wkv and wgate; 20: wkv): rows [128r, +128) of 512, a quarter of
-    // the projections (the attention line's split); its norm stays whole
+    // compressor (layers 2, 8, 14: wkv and wgate; 20: wkv): split along output rows
     {"attn.compressor.wkv.weight", Rule::Rows},
+    {"attn.compressor.wkv.trellis", Rule::Cols, EXL3},
+    {"attn.compressor.wkv.suh", Rule::Rep},
+    {"attn.compressor.wkv.svh", Rule::Rows},
+    {"attn.compressor.wkv.mul1", Rule::Skip},
     {"attn.compressor.wgate.weight", Rule::Rows},
+    {"attn.compressor.wgate.trellis", Rule::Cols, EXL3},
+    {"attn.compressor.wgate.suh", Rule::Rep},
+    {"attn.compressor.wgate.svh", Rule::Rows},
+    {"attn.compressor.wgate.mul1", Rule::Skip},
     {"attn.compressor.norm.weight", Rule::Rep},
     // indexer: replicated (decode splits the scanned positions across ranks, not the heads)
     {"attn.indexer.wq_b.weight", Rule::Rep, L1},
     {"attn.indexer.wq_b.scale", Rule::Rep},
+    {"attn.indexer.wq_b.trellis", Rule::Rep, EXL3},
+    {"attn.indexer.wq_b.suh", Rule::Rep},
+    {"attn.indexer.wq_b.svh", Rule::Rep},
+    {"attn.indexer.wq_b.mul1", Rule::Skip},
     {"attn.indexer.weights_proj.weight", Rule::Rep},
     {"attn.indexer.wk.weight", Rule::Rep},
+    {"attn.indexer.wk.trellis", Rule::Rep, EXL3},
+    {"attn.indexer.wk.suh", Rule::Rep},
+    {"attn.indexer.wk.svh", Rule::Rep},
+    {"attn.indexer.wk.mul1", Rule::Skip},
     {"attn.indexer.k_norm.weight", Rule::Rep},
-    // 4 keys + 1 value, each 5120 wide: every rank takes the same quarter of each
+    // 4 keys + 1 value, each 5120 wide: every rank takes the same fraction of each
     {"engram.wkv.weight", Rule::RowsSeg5},
     {"engram.wkv.scale", Rule::RowsSeg5},
+    {"engram.wkv.trellis", Rule::ColsSeg5, EXL3},
+    {"engram.wkv.suh", Rule::Rep},
+    {"engram.wkv.svh", Rule::RowsSeg5},
+    {"engram.wkv.mul1", Rule::Skip},
     {"engram.q_weight", Rule::Rep},
     {"engram.k_weight", Rule::Rep},
     {"engram.embed.weight", Rule::Skip},  // the tables stay in the kit's per-rank NVMe shards
@@ -101,6 +168,10 @@ const Entry kLayerOnly[] = {
 const Entry kMtpOnly[] = {
     {"main_proj.weight", Rule::Rows, L1},  // mtp.0 only: 15360 -> 5120, split by output
     {"main_proj.scale", Rule::Rows},
+    {"main_proj.trellis", Rule::Cols, EXL3},
+    {"main_proj.suh", Rule::Rep},
+    {"main_proj.svh", Rule::Rows},
+    {"main_proj.mul1", Rule::Skip},
     {"main_norm.weight", Rule::Rep},
     {"norm.weight", Rule::Rep},  // mtp.2 only
     {"markov_head.embed.weight", Rule::Rep},  // lookups, like embed
@@ -130,7 +201,7 @@ std::string component_of(const std::string& n) {
   const char* c;
   auto has = [&](const char* s) { return n.find(s) != std::string::npos; };
   if (n == "embed.weight") c = "embed";
-  else if (n == "head.weight") c = "head";
+  else if (n == "head.weight" || n.rfind("head.", 0) == 0) c = "head";
   else if (has(".experts.N.")) c = "routed experts";
   else if (has("shared_experts")) c = "shared expert";
   else if (has("compressor")) c = "compressor";
@@ -156,6 +227,12 @@ int group_of(const std::string& name) {
 DType dtype_of(const SrcTensor& t) {
   if (t.dtype == "F32") return DType::F32;
   if (t.dtype == "BF16") return DType::BF16;
+  if (t.dtype == "F16") return DType::F16;
+  if (t.dtype == "I16") {
+    if (t.name.size() < 8 || t.name.compare(t.name.size() - 8, 8, ".trellis") != 0)
+      die("%s is I16 but is not an EXL3 trellis tensor", t.name.c_str());
+    return DType::EXL3;
+  }
   if (t.dtype == "F8_E4M3") return DType::F8_E4M3;
   if (t.dtype == "F8_E8M0") return DType::F8_E8M0;
   if (t.dtype == "I8") {
@@ -214,9 +291,10 @@ Cut cut(const SrcTensor& t, Rule rule, int r, int w, uint64_t base) {
       break;
     }
     case Rule::Cols: {
-      if (t.shape.size() != 2 || t.shape[1] % w) die("%s: columns do not split %d ways", t.name.c_str(), w);
-      uint64_t nc = t.shape[1] / w, eb = st_dtype_bytes(t.dtype);
-      c.pieces.push_back({&t, 0, v.rows, nc * eb * r, nc * eb, base});
+      if (t.shape.size() < 2 || t.shape[1] % w) die("%s: columns do not split %d ways", t.name.c_str(), w);
+      uint64_t nc = t.shape[1] / w, stride = st_dtype_bytes(t.dtype);
+      for (size_t i = 2; i < t.shape.size(); i++) stride *= t.shape[i];
+      c.pieces.push_back({&t, 0, v.rows, nc * stride * r, nc * stride, base});
       c.shape[1] = nc;
       c.kind = SliceKind::Cols;
       std::snprintf(buf, sizeof buf, "cols [%llu*r, +%llu) of %llu%s", (unsigned long long)nc, (unsigned long long)nc,
@@ -234,6 +312,30 @@ Cut cut(const SrcTensor& t, Rule rule, int r, int w, uint64_t base) {
       std::snprintf(buf, sizeof buf, "%u segments of %llu rows, each rows [%llu*r, +%llu)", kSegs,
                     (unsigned long long)seg, (unsigned long long)n, (unsigned long long)n);
       c.desc = buf;
+      break;
+    }
+    case Rule::ColsSeg5: {
+      if (t.shape.size() < 2 || t.shape[1] % (kSegs * w))
+        die("%s: cols do not split into %u x %d", t.name.c_str(), kSegs, w);
+      uint64_t seg = t.shape[1] / kSegs, nc = seg / w, stride = st_dtype_bytes(t.dtype);
+      for (size_t i = 2; i < t.shape.size(); i++) stride *= t.shape[i];
+      // Copy row-by-row, concatenating the kSegs column slices into contiguous output rows
+      const uint64_t out_rb = nc * kSegs * stride;
+      for (uint64_t row = 0; row < v.rows; row++)
+        for (uint32_t s = 0; s < kSegs; s++)
+          c.pieces.push_back({&t, row, 1, (s * seg + nc * r) * stride, nc * stride, base + row * out_rb + s * nc * stride});
+      c.shape[1] = nc * kSegs;
+      c.kind = SliceKind::ColsSeg;
+      c.nseg = kSegs;
+      std::snprintf(buf, sizeof buf, "%u segments of %llu cols, each cols [%llu*r, +%llu)", kSegs,
+                    (unsigned long long)seg, (unsigned long long)nc, (unsigned long long)nc);
+      c.desc = buf;
+      break;
+    }
+    case Rule::RankSlice: {
+      c.pieces.push_back({&t, 0, v.rows, 0, v.row_bytes, base});
+      c.kind = SliceKind::RankSlice;
+      c.desc = "rank slice";
       break;
     }
     case Rule::Skip: die("cut() on a skipped tensor");
@@ -328,11 +430,26 @@ Plan make_plan(const Checkpoint& ck, int rank, int world) {
     }
     std::string out = name;
     int expert = -1;
-    size_t pos = name.find(".ffn.experts.");
-    if (pos != std::string::npos) {
-      size_t a = pos + 13, b = name.find('.', a);
-      expert = std::stoi(name.substr(a, b - a));
-      out = name.substr(0, a) + name.substr(b + 1);
+    if (it->second.rule == Rule::RankSlice) {
+      // e.g. layers.0.attn.wo_a.slice.3.trellis -> 8 slices split evenly across ranks
+      size_t spos = name.find(".slice.");
+      if (spos == std::string::npos) die("RankSlice rule on %s without .slice.", name.c_str());
+      size_t a = spos + 7, b = name.find('.', a);
+      int sl = std::stoi(name.substr(a, b - a));
+      constexpr int kNumSlices = 8;
+      if (kNumSlices % world) die("%s: %d slices do not split %d ways", name.c_str(), kNumSlices, world);
+      int per_rank = kNumSlices / world;
+      if (sl / per_rank != rank) continue;
+      // Keep original slice name on this rank (or stack by local slice index)
+      expert = sl - rank * per_rank;
+      out = name.substr(0, spos) + name.substr(b);
+    } else {
+      size_t pos = name.find(".ffn.experts.");
+      if (pos != std::string::npos) {
+        size_t a = pos + 13, b = name.find('.', a);
+        expert = std::stoi(name.substr(a, b - a));
+        out = name.substr(0, a) + name.substr(b + 1);
+      }
     }
     auto& g = groups[out];
     g.rule = it->second.rule;
@@ -358,13 +475,18 @@ Plan make_plan(const Checkpoint& ck, int rank, int world) {
     bool stacked = g.srcs[0].first >= 0;
     if (stacked) {
       for (size_t e = 0; e < g.srcs.size(); e++) {
-        if (g.srcs[e].first != (int)e) die("%s: expert %zu missing", out.c_str(), e);
+        if (g.srcs[e].first != (int)e) die("%s: element %zu missing", out.c_str(), e);
         const SrcTensor& t = *g.srcs[e].second;
-        if (t.shape != first.shape || t.dtype != first.dtype) die("%s: experts differ in shape or dtype", out.c_str());
+        if (t.shape != first.shape || t.dtype != first.dtype) die("%s: stacked elements differ in shape or dtype", out.c_str());
       }
       o.nstack = (uint32_t)g.srcs.size();
-      size_t a = out.find(".ffn.experts.") + 13;
-      o.source = out.substr(0, a) + "{e}." + out.substr(a);
+      if (g.rule == Rule::RankSlice) {
+        size_t a = out.rfind('.');
+        o.source = out.substr(0, a) + ".slice.{e}" + out.substr(a);
+      } else {
+        size_t a = out.find(".ffn.experts.") + 13;
+        o.source = out.substr(0, a) + "{e}." + out.substr(a);
+      }
     } else {
       if (g.srcs.size() != 1) die("%s: %zu sources", out.c_str(), g.srcs.size());
       o.source = first.name;
@@ -389,7 +511,7 @@ Plan make_plan(const Checkpoint& ck, int rank, int world) {
     if (elems * dtype_bytes(o.dtype) != o.bytes) die("%s: shape %s does not match %llu bytes", out.c_str(),
                                                       shape_str(o.shape).c_str(), (unsigned long long)o.bytes);
     if (o.shape.size() > 4) die("%s: more than 4 dims", out.c_str());
-    o.layout = g.layout;
+    o.layout = (g.layout == Layout::L2 && o.dtype == DType::F16) ? Layout::Natural : g.layout;
     TileGeom geom;
     std::string why;
     if (o.layout != Layout::Natural && !tile_geom(o.layout, o.dtype, uint32_t(o.shape.size()), o.shape.data(), geom, &why))

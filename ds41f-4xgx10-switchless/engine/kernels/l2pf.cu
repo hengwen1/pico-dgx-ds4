@@ -19,7 +19,11 @@ namespace {
 
 constexpr uint32_t kChunk = 8192;
 constexpr int kRanges = 16;
+#ifdef DSGB10_SM110
+constexpr float kGbps = 230;  // Thor: 255 GB/s DRAM, 32 MiB L2 (l2_retention paced 230 = 99-100% L2 hit)
+#else
 constexpr float kGbps = 200;  // the pace (micro/l2_retention's lat test: no fill cost at ~175 in small bursts)
+#endif
 
 struct Queue {  // a layer's planned weights in the order the step reads them
   const uint8_t* p[kRanges];

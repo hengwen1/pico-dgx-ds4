@@ -32,10 +32,14 @@ __device__ __forceinline__ void wait_prev() { asm volatile("griddepcontrol.wait;
 // two instances by the row budget RB (ops.h row_budget): kLowRows, the kernels and launches of before B4, for
 // steps of at most 8 rows; kDecodeRows for 9..16. wide64: 17..kMaxRows rows take k_allreduce_hc_wide (1024
 // threads, items in a loop): each item's arithmetic is the same, so every output has the same bits.
+#ifdef DSGB10_SM110
+constexpr int kArGrid = 20;  // Thor: 20 SMs; waiting kernel must fit resident
+#else
 constexpr int kArGrid = 40;
-constexpr int kArCols = kDim / kArGrid;  // 128
+#endif
+constexpr int kArCols = kDim / kArGrid;  // 256 on Thor, 128 on GB10
 // (kMixStride, ops.h: floats per row of the mix partials, after the partial sums)
-constexpr int kMaxChunks = kDim / 512;   // attn::hc_project chunks of one copy
+constexpr int kMaxChunks = (kHcDim / kRanks) / 512;   // attn::hc_project chunks of one rank's slice
 static_assert(kDim % kArGrid == 0, "allreduce_hc columns");
 template <bool kF32, int RB>
 struct ArShape {
@@ -417,9 +421,14 @@ void launch_allreduce_hc(const comm::DevChannel& ch, const void* part, int R, co
                  static_cast<const uint8_t*>(part), R, chunks, nchunks, scale, base,
                  reinterpret_cast<const uint16_t*>(res), pre, post, comb, reinterpret_cast<uint16_t*>(stream),
                  reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
-  else
+  else if constexpr (ArShape<kF32, kDecodeRows>::kThreads <= 1024)
     attn::launch(k_allreduce_hc<kF32, kMixes, kDecodeRows>, dim3(kArGrid), dim3((ArShape<kF32, kDecodeRows>::kThreads)), 0, s,
                  true, ch, static_cast<const uint8_t*>(part), R, chunks, nchunks, scale, base,
+                 reinterpret_cast<const uint16_t*>(res), pre, post, comb, reinterpret_cast<uint16_t*>(stream),
+                 reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
+  else
+    attn::launch(k_allreduce_hc_wide<kF32, kMixes>, dim3(kArGrid), dim3(kWideThreads), 0, s, true, ch,
+                 static_cast<const uint8_t*>(part), R, chunks, nchunks, scale, base,
                  reinterpret_cast<const uint16_t*>(res), pre, post, comb, reinterpret_cast<uint16_t*>(stream),
                  reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
 }

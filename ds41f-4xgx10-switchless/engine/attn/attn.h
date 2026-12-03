@@ -12,10 +12,15 @@
 
 namespace attn {
 
+#ifndef DSGB10_TP
+#define DSGB10_TP 4
+#endif
 inline constexpr int kDim = 5120;      // model width
 inline constexpr int kHead = 512;      // latent / head dim (MQA: one latent shared by all heads)
 inline constexpr int kRope = 64;       // rotary dims, the last 64 of a head
-inline constexpr int kHeads = 16;      // query heads per rank (64 / TP4)
+inline constexpr int kHeads = 64 / DSGB10_TP;      // query heads per rank (16 at TP=4, 32 at TP=2)
+inline constexpr int kTileHeads = 16;              // query heads per MMA CTA
+inline constexpr int kHeadGroups = kHeads / kTileHeads;
 inline constexpr int kQLora = 1280;
 inline constexpr int kWindow = 128;
 inline constexpr int kRing = 256;      // window ring slots: window + room for verify rows

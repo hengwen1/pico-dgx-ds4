@@ -5,6 +5,7 @@
 #pragma once
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -32,7 +33,11 @@ void act_quant(const __nv_bfloat16* x, int M, int K, uint8_t* q, uint8_t* s, cud
 // Launch shape of the GEMV kernels: n-tiles of 8 rows per warp (template-selected: 1, 2 or 4),
 // warps along N and along K per CTA.
 struct GemvCfg {
+#ifdef DSGB10_SM110
+  int mt = 1, wn = 1, wk = 4;
+#else
   int mt = 1, wn = 1, wk = 16;
+#endif
   bool pdl = true;    // launch with programmatic stream serialization (overlap with the previous kernel)
   bool tiled = false; // weights in the tiled layout of tile_fp8()
   // gemv_fp8 with tiled weights and mt = wn = 1: the persistent kernel (gemv_fp8.cu), the same bits.
@@ -238,7 +243,11 @@ struct MoeWeights {
 };
 
 struct MoeCfg {
+#ifdef DSGB10_SM110
+  int up = 3, down = 4;  // Thor (20 SMs): up=3 beats up=0 across M=1..8
+#else
   int up = 0, down = 4;  // kernel variants (moe.cu); up 6..9 do the routed dot products on CUDA cores
+#endif
   int up_grid = 0;       // CTAs of the persistent first kernel; 0 = all that fit
   bool pdl = true;
   int phases = 3;        // bit 0: moe_up, bit 1: moe_down (benchmarks)
@@ -286,9 +295,10 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
 // FP8 x FP8 block-scaled GEMM: y = bf16(act_quant(x) W^T) per segment (several matrices sharing
 // the input, e.g. wq_a + wkv). Every N must be a multiple of 64, K of 64. Weights tiled by tile_fp8.
 void gemm_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, cudaStream_t st);
-// out = bf16(((p0 + p1) + p2) + p3), fp32 sums of the bf16 partials p_k = part + k * slot (n elements
+// out = bf16(sum_{k=0..n_ranks-1} p_k), fp32 sums of the bf16 partials p_k = part + k * slot (n elements
 // each, n a multiple of 8), rounded once: the reduce-scatter's sum, for partials made on one rank.
-void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st);
+void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st,
+                 int n_ranks = 4);
 // The shared expert's w1/w3 (each [N][K], N a multiple of 64) with SwiGLU, bf16 rounding and act_quant
 // fused: hq [M][N] e4m3, hs [M][N/32] ue8m0, ready for w2's gemm_fp8_p.
 void gemm_fp8_swiglu_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w1, const uint8_t* s1,
@@ -356,6 +366,10 @@ bool moe_prefill_fuses(int M);
 // memory. One kernel of `blocks` blocks of 256 threads on st, every rank in the same order.
 void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
                     __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32);
+// Same fused combine + reduce-scatter over caller-provided bf16 buffers (dout [P][D], shout [M][D], pos_srt [M][6]).
+void moe_combine_rs_raw(const comm::DevChannel& ch, const __nv_bfloat16* dout, const __nv_bfloat16* shout,
+                        const int* pos_srt, int M, int rq, int col0, int cols, __nv_bfloat16* out, size_t ld_out,
+                        cudaStream_t st, int blocks = 32);
 
 // ---- the decode step's L2 prefetch (l2pf.cu) ------------------------------------------------------
 // While a collective, or the attention, leaves DRAM idle, a side stream prefetches into L2 the weights the
@@ -399,5 +413,96 @@ void l2pf_tune_env(int rank);
 void l2pf_tune_poll();
 void l2pf_tune_tick();  // every 8th call polls (a decode step's launch, on every rank)
 bool l2pf_tuned();
+
+// ---- EXL3 (ExLlamaV3 mul1 trellis) kernels (exl3.cu) ----------------------------------------------
+// 128-point normalized Walsh-Hadamard transform: bf16 x [M][K] (row stride ld_x or K) * fp16 suh [K] -> fp16 xh [M][K].
+void exl3_had128(const __nv_bfloat16* x, const __half* suh, __half* xh, int M, int K, cudaStream_t st, int ld_x = 0);
+
+// Reconstruct packed EXL3 mul1 trellis [K/16][N/16][16*bpw] (uint16) into fp16 [K][N] (transpose_nk=false)
+// or transposed [N][K] (transpose_nk=true). bpw in {2,3,4,5,6,7,8}; K % 16 == 0, N % 128 == 0.
+void exl3_reconstruct(const uint16_t* trellis, __half* out, int K, int N, int bpw, bool transpose_nk, cudaStream_t st);
+
+// Materialize full effective EXL3 weight matrix as row-major BF16 [N][K] (one-time bind() helper, e.g. indexer.wk):
+// out[n, k] = (diag(svh) @ H_128 @ W_trellis^T @ H_128 @ diag(suh))[n, k], so x @ out^T == EXL3(x).
+void exl3_dequant_bf16(const uint16_t* trellis, const __half* suh, const __half* svh,
+                       int N, int K, int bpw, __nv_bfloat16* out, cudaStream_t st);
+
+// Utility kernels for EXL3 model integration (Engram FP8->BF16, shared expert SwiGLU/add, F16/F32 bind helpers).
+void fp8_to_bf16(const uint8_t* xq, const uint8_t* xs, int M, int K, __nv_bfloat16* out, cudaStream_t st);
+void swiglu_bf16(const __nv_bfloat16* gate_up1, const __nv_bfloat16* up3, __nv_bfloat16* out, size_t n, cudaStream_t st);
+void add_f32_inplace(float* dst, const float* src, size_t n, cudaStream_t st);
+void f16_to_bf16(const __half* in, __nv_bfloat16* out, size_t n, cudaStream_t st);
+void f16_to_f32(const __half* in, float* out, size_t n, cudaStream_t st);
+void mul_f32(const float* a, const float* b, float* out, size_t n, cudaStream_t st);
+// Pre-initialize EXL3 Split-K scratch buffer before CUDA graph capture.
+void exl3_init();
+
+// Fused EXL3 decode GEMV (M <= 16, K % 128 == 0, N % 128 == 0, bpw in {2..8}) with automatic Split-K:
+// y = H_128(H_128(x * suh) @ W_trellis) * svh -> fp32 (yf) and/or bf16 (yb), row strides ld_x (0: K) and ld_y (0: N).
+// When add_to_y=true and yf!=nullptr, adds into yf instead of overwriting.
+void gemv_exl3_xh(const __half* xh, int M, const uint16_t* trellis, const __half* svh,
+                  int N, int K, int bpw, float* yf, __nv_bfloat16* yb, cudaStream_t st, int ld_y = 0,
+                  bool add_to_y = false);
+void gemv_exl3(const __nv_bfloat16* x, int M, const uint16_t* trellis, const __half* suh, const __half* svh,
+               int N, int K, int bpw, float* yf, __nv_bfloat16* yb, __half* xh_scratch, cudaStream_t st,
+               int ld_x = 0, int ld_y = 0, bool add_to_y = false);
+
+// Grouped Split-K EXL3 decode GEMV for G <= 4 independent projections of identical (N_grp, K, bpw)
+// (e.g. all 4 wo_a groups in a single high-occupancy launch). xh_scratch needs G * M * K halfs.
+struct Exl3GemvGroup {
+  const __nv_bfloat16* x;
+  const uint16_t* trellis;
+  const __half* suh;
+  const __half* svh;
+  float* yf;
+  __nv_bfloat16* yb;
+};
+void gemv_exl3_grouped(const Exl3GemvGroup* groups, int G, int M, int N_grp, int K, int bpw,
+                       __half* xh_scratch, cudaStream_t st, int ld_x = 0, int ld_y = 0, bool add_to_y = false);
+
+// Fused EXL3 decode shared expert: y += (silu(x @ w1) * (x @ w3)) @ w2 (adds directly into fp32 y [M][D]).
+// Fuses w1 + w3 Split-K + SwiGLU + suh2 + had128 into one launch (when bpw1 == bpw3), then Split-K w2 add.
+// xh_scratch needs M * (2 * D + I) halfs.
+void gemv_exl3_shared_ffn(const __nv_bfloat16* x, int M,
+                          const uint16_t* w1, const __half* suh1, const __half* svh1, int bpw1,
+                          const uint16_t* w3, const __half* suh3, const __half* svh3, int bpw3,
+                          const uint16_t* w2, const __half* suh2, const __half* svh2, int bpw2,
+                          int D, int I, __half* xh_scratch, float* y, cudaStream_t st, bool add_to_y = true);
+
+// Stacked routed EXL3 MoE weights for one layer (uniform bpw per layer: 2 or 3 for DeepSeek-V4.1-Flash EXL3).
+// w1, w3: [E][D/16][I/16][16*bpw]; suh1, suh3: [E][D]; svh1, svh3: [E][I].
+// w2:     [E][I/16][D/16][16*bpw]; suh2: [E][I]; svh2: [E][D].
+struct Exl3MoeWeights {
+  const uint16_t *w1, *w3, *w2;
+  const __half *suh1, *svh1, *suh3, *svh3, *suh2, *svh2;
+};
+size_t moe_exl3_workspace_bytes(int D, int I);
+void moe_exl3(const __nv_bfloat16* x, int M, const int* idx, const float* wts,
+              const Exl3MoeWeights& w, int D, int I, int bpw, void* ws_buf, float* y, cudaStream_t st);
+
+// Prefill EXL3 GEMM (M >= 1, K % 128 == 0, N % 128 == 0, bpw in {2..8}):
+// Reconstructs W slabs to fp16 [N_slab][K] and runs tcgen05 FP16 GEMM on sm_110a with fused output Hadamard + svh.
+size_t gemm_exl3_p_workspace_bytes(int M, int N, int K);
+void gemm_exl3_p(const __nv_bfloat16* x, int M, const uint16_t* trellis, const __half* suh, const __half* svh,
+                 int N, int K, int bpw, float* yf, __nv_bfloat16* yb, void* ws_buf, cudaStream_t st,
+                 int ld_x = 0, int ld_y = 0);
+
+// Fused routed EXL3 MoE prefill (any M >= 1, E <= 1024, D % 128 == 0, I % 128 == 0, bpw in {2, 3, 4}):
+// On sm_110a (Thor): fused in-SMEM EXL3 trellis decode -> tcgen05.mma.cta_group::1.kind::f16 (128/64/32-row tiles).
+// On sm_121a (GB10): register-direct mma.sync.m16n8k16 (64/32-row tiles).
+// Supports phased execution (1: bucket/scatter, 4: W1+W3+SwiGLU, 8: DOWN [col0, +cols), 16: combine -> y)
+// and fused column-group combine + reduce-scatter via moe_exl3_combine_rs().
+struct MoeExl3PCfg {
+  int phases = 31;  // bitmask: 1=bucket, 4=up(W1+W3), 8=down(W2), 16=combine
+  int col0 = 0;     // phase 8 output column start (multiple of 128)
+  int cols = 0;     // phase 8 output column count (0: D - col0; multiple of 128)
+};
+size_t moe_exl3_prefill_workspace_bytes(int M, int E, int D, int I);
+void moe_exl3_prefill(const __nv_bfloat16* x, int M, const int* idx, const float* wts, int E,
+                      const Exl3MoeWeights& w, int D, int I, int bpw, void* ws_buf, float* y, cudaStream_t st,
+                      MoeExl3PCfg cfg = {});
+void moe_exl3_combine_rs(const comm::DevChannel& ch, void* ws_buf, const __nv_bfloat16* shout, int M, int E, int D,
+                         int I, int rq, int col0, int cols, __nv_bfloat16* out, size_t ld_out, cudaStream_t st,
+                         int blocks = 4);
 
 }  // namespace dsk

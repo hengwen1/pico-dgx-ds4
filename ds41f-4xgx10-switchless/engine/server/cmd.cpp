@@ -51,6 +51,9 @@ double now_s() {
 }
 
 void pin_self(int cpu) {
+  if (cpu < 0) return;
+  long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+  if (ncpu > 0 && cpu >= ncpu) cpu = (int)(ncpu - 1);
   cpu_set_t set;
   CPU_ZERO(&set);
   CPU_SET(cpu, &set);

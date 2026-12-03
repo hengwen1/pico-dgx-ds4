@@ -448,9 +448,12 @@ struct Store::Impl {
 
   void run() {
     if (cfg.cpu >= 0) {
+      int cpu = cfg.cpu;
+      long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+      if (ncpu > 0 && cpu >= ncpu) cpu %= (int)ncpu;
       cpu_set_t set;
       CPU_ZERO(&set);
-      CPU_SET(cfg.cpu, &set);
+      CPU_SET(cpu, &set);
       pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     }
     const uint64_t spin_ns = cfg.spin_us < 0 ? ~uint64_t(0) : uint64_t(cfg.spin_us) * 1000;

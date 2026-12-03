@@ -187,7 +187,7 @@ __device__ __forceinline__ void bf16x8(const uint4& u, float (&v)[8]) {
 
 template <class K>
 void set_smem(K kernel, size_t bytes) {
-  if (bytes > 48 * 1024) CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));
+  if (bytes > 32 * 1024) CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));
 }
 
 // =============================================================================================
@@ -615,15 +615,15 @@ void launch_gemm16(const G16Args& a, cudaStream_t st) {
              a);
 }
 
-// Four bf16 partials summed in fp32 in order, rounded once (comm's sum8_bf16 and reduce16).
-__global__ void k_sum4_bf16(const uint4* __restrict__ part, size_t slot16, size_t n16, uint4* __restrict__ out) {
+// n_ranks bf16 partials summed in fp32 in order, rounded once (comm's sum8_bf16 and reduce16).
+__global__ void k_sum4_bf16(const uint4* __restrict__ part, size_t slot16, size_t n16, uint4* __restrict__ out,
+                            int n_ranks) {
   pdl_launch_dependents();
   pdl_wait();
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n16; i += (size_t)gridDim.x * blockDim.x) {
     float s[8], f[8];
     bf16x8(part[i], s);
-#pragma unroll
-    for (int k = 1; k < 4; ++k) {
+    for (int k = 1; k < n_ranks; ++k) {
       bf16x8(part[k * slot16 + i], f);
 #pragma unroll
       for (int j = 0; j < 8; ++j) s[j] += f[j];
@@ -1363,6 +1363,7 @@ struct CombRsArgs {
 
 __global__ void __launch_bounds__(256) k_moe_combine_rs(comm::DevChannel ch, CombRsArgs a, uint32_t piece) {
   const uint64_t s0 = comm::next_seq(ch);
+  const uint32_t W = (uint32_t)ch.world;
   const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
   const size_t qbytes = (size_t)a.rq * a.cols * 4, npieces = (qbytes + piece - 1) / piece;
   auto len = [&](size_t i) { return (uint32_t)(qbytes - i * piece < piece ? qbytes - i * piece : piece); };
@@ -1389,16 +1390,16 @@ __global__ void __launch_bounds__(256) k_moe_combine_rs(comm::DevChannel ch, Com
       const size_t e = (i * piece + (size_t)j * 16) / 4;  // element of the quarter's stream
       const int r = (int)(e / a.cols), col = a.c0 + (int)(e % a.cols);
 #pragma unroll 1
-      for (int k = 0; k < 4; k++) sb[(size_t)k * pl + j] = sums(k * a.rq + r, col);
+      for (int k = 0; k < ch.world; k++) sb[(size_t)k * pl + j] = sums(k * a.rq + r, col);
     }
   };
   copy(0, s0);
-  comm::post_grid(ch, s0, 4 * len(0), comm::kOpReduceScatter);
+  comm::post_grid(ch, s0, W * len(0), comm::kOpReduceScatter);
   if (npieces > 1) copy(1, s0 + 1);
   for (size_t i = 0; i < npieces; i++) {
     const uint64_t s = s0 + i;
     comm::wait_all(ch, s);
-    if (i + 1 < npieces) comm::post_grid(ch, s + 1, 4 * len(i + 1), comm::kOpReduceScatter);
+    if (i + 1 < npieces) comm::post_grid(ch, s + 1, W * len(i + 1), comm::kOpReduceScatter);
     const uint32_t pl = len(i) / 16;
     const size_t qoff = (size_t)ch.rank * pl * 16;
     for (uint32_t j = t0; j < pl; j += stride) {
@@ -1477,6 +1478,14 @@ void launch_down_g(MoePArgs a, int G, int maxt, bool fused, bool h, cudaStream_t
              true, a);
 }
 
+#ifdef DSGB10_SM110
+#include "kernels/prefill_tcgen05.cuh"
+static bool use_tc5() {
+  static const bool on = !std::getenv("DSGB10_NO_TC5") || std::atoi(std::getenv("DSGB10_NO_TC5")) == 0;
+  return on;
+}
+#endif
+
 void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, int epi,
                   uint8_t* hq, uint8_t* hs, int n_inter, cudaStream_t st) {
   if (M < 1 || K % 64 || nseg < 1 || nseg > kMaxSegs) die("gemm_fp8_p: M=%d K=%d nseg=%d", M, K, nseg);
@@ -1488,6 +1497,45 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
     if (segs[i].N % 64) die("gemm_fp8_p: segment %d N=%d not a multiple of 64", i, segs[i].N);
     all128 &= segs[i].N % 128 == 0;
   }
+#ifdef DSGB10_SM110
+  if (use_tc5()) {
+    const bool k128 = (K % 128 == 0);
+    if (epi == kEpiSwiglu) {
+      if (n_inter % 64) die("gemm_fp8_swiglu_p: N=%d", n_inter);
+      if (n_inter % 128 == 0 && M >= 128 && !g_tune.small) {
+        if (k128) tc5::launch_gemm_fp8_tc5<256, 128, 3, kEpiSwiglu>(a, n_inter / 128, st);
+        else tc5::launch_gemm_fp8_tc5<256, 64, 4, kEpiSwiglu>(a, n_inter / 128, st);
+      } else {
+        if (k128) tc5::launch_gemm_fp8_tc5<128, 128, 3, kEpiSwiglu>(a, n_inter / 64, st);
+        else tc5::launch_gemm_fp8_tc5<128, 64, 4, kEpiSwiglu>(a, n_inter / 64, st);
+      }
+      return;
+    }
+    const int mtiles = (M + 127) / 128;
+    int bn = 128;
+    if (g_tune.small || !all128) {
+      bn = 64;
+    } else if (g_tune.fp8 == 2) {
+      bool all256 = true;
+      for (int i = 0; i < nseg; ++i) all256 &= (segs[i].N % 256 == 0);
+      if (all256 && mtiles >= 2) bn = 256;
+    }
+    a.tile0[0] = 0;
+    for (int i = 0; i < nseg; ++i) a.tile0[i + 1] = a.tile0[i] + segs[i].N / bn;
+    const int nt = a.tile0[nseg];
+    if (bn == 256) {
+      if (k128) tc5::launch_gemm_fp8_tc5<256, 128, 3, kEpiBf16>(a, nt, st);
+      else tc5::launch_gemm_fp8_tc5<256, 64, 4, kEpiBf16>(a, nt, st);
+    } else if (bn == 128) {
+      if (k128) tc5::launch_gemm_fp8_tc5<128, 128, 3, kEpiBf16>(a, nt, st);
+      else tc5::launch_gemm_fp8_tc5<128, 64, 4, kEpiBf16>(a, nt, st);
+    } else {
+      if (k128) tc5::launch_gemm_fp8_tc5<64, 128, 3, kEpiBf16>(a, nt, st);
+      else tc5::launch_gemm_fp8_tc5<64, 64, 4, kEpiBf16>(a, nt, st);
+    }
+    return;
+  }
+#endif
   // Tiles (measured at M = 2048 / 4096, docs in README): 128x128 with 4 warps of 64x64 and 3 stages
   // (48 KB, two CTAs per SM) beats 8-warp and 128x256 / 256x128 tiles by 5-25 %.
   const int v = g_tune.fp8;
@@ -1527,19 +1575,29 @@ void gemm_fp8_any(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* seg
   else launch_gemm_fp8<128, 128, 64, 64, 3, kEpiBf16>(a, nt, st);
 }
 
+int pf_sm_count() {
+  static const int n = [] {
+    int d = 0, c = 0;
+    CUDA_CHECK(cudaGetDevice(&d));
+    CUDA_CHECK(cudaDeviceGetAttribute(&c, cudaDevAttrMultiProcessorCount, d));
+    return c > 0 ? c : 20;
+  }();
+  return n;
+}
+
 }  // namespace
 
 void gemm_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, cudaStream_t st) {
   gemm_fp8_any(xq, xs, M, segs, nseg, K, kEpiBf16, nullptr, nullptr, 0, st);
 }
 
-void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st) {
-  if (n % 8 || slot % 8) die("sum4_bf16_p: n=%zu slot=%zu", n, slot);
+void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st, int n_ranks) {
+  if (n % 8 || slot % 8 || n_ranks < 1) die("sum4_bf16_p: n=%zu slot=%zu n_ranks=%d", n, slot, n_ranks);
   if (!n) return;
   const size_t n16 = n / 8;
-  const int blocks = (int)std::min<size_t>((n16 + 255) / 256, 48 * 8);
+  const int blocks = (int)std::min<size_t>((n16 + 255) / 256, (size_t)pf_sm_count() * 8);
   launch_pdl(k_sum4_bf16, dim3(blocks), dim3(256), 0, st, true, reinterpret_cast<const uint4*>(part), slot / 8, n16,
-             reinterpret_cast<uint4*>(out));
+             reinterpret_cast<uint4*>(out), n_ranks);
 }
 
 void gemm_fp8_swiglu_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w1, const uint8_t* s1,
@@ -1551,6 +1609,15 @@ void gemm_fp8_swiglu_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_
 void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* y, cudaStream_t st) {
   if (M < 1 || K % 64 || N % 32) die("gemm_bf16_p: M=%d N=%d K=%d", M, N, K);
   G16Args a{x, K, M, K, W, nullptr, N, N, y, nullptr, nullptr, nullptr};
+#ifdef DSGB10_SM110
+  if (use_tc5() && N % 64 == 0) {
+    if (!g_tune.small && N % 128 == 0 && (N / 128) * ((M + 127) / 128) >= 40)
+      tc5::launch_gemm16_tc5<128, false>(a, st);
+    else
+      tc5::launch_gemm16_tc5<64, false>(a, st);
+    return;
+  }
+#endif
   // small-M tiles (the router gate: N = 384 in 12 or 24 CTAs per M tile instead of 3)
   if ((g_tune.small == 1 || (N == 384 && M <= g_tune.gate_m)) && N % 32 == 0) return launch_gemm16<32, 32, 32, 16, 4, false>(a, st);
   if (g_tune.small == 2 && N % 16 == 0) return launch_gemm16<16, 16, 16, 16, 4, false>(a, st);
@@ -1565,6 +1632,15 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
     die("gemm_bf16_rows_p: M=%d N0=%d N=%d K=%d", M, N0, N, K);
   G16Args a{x, K, M, K, reinterpret_cast<const uint8_t*>(W0), nullptr, N, N, y0, nullptr, nullptr, nullptr};
   a.ldw = K, a.N0 = N0, a.W1 = reinterpret_cast<const uint8_t*>(W1), a.yf1 = y1, a.rnd = round_bf16;
+#ifdef DSGB10_SM110
+  if (use_tc5()) {
+    if (N0 % 128 == 0 && N % 128 == 0 && (N / 128) * ((M + 127) / 128) >= 40)
+      tc5::launch_gemm16_tc5<128, false>(a, st);
+    else
+      tc5::launch_gemm16_tc5<64, false>(a, st);
+    return;
+  }
+#endif
   // 128x128 tiles while they make two waves, else 64x64 (both divide every segment)
   if (N0 % 128 == 0 && N % 128 == 0 && N / 128 * ((M + 127) / 128) >= 96)
     launch_gemm16<128, 128, 64, 32, 3, false>(a, st);
@@ -1579,6 +1655,13 @@ void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* 
   // 128x256 tiles while they make two waves or more; smaller tiles for short chunks
   const int mtiles = (M + 127) / 128;
   const bool t256 = N % 256 == 0 && group_rows % 256 == 0;
+#ifdef DSGB10_SM110
+  if (use_tc5()) {
+    if (!g_tune.small && (N / 128) * mtiles >= 20) tc5::launch_gemm16_tc5<128, true>(a, st);
+    else tc5::launch_gemm16_tc5<64, true>(a, st);
+    return;
+  }
+#endif
   if (g_tune.small == 1) return launch_gemm16<32, 64, 32, 32, 4, true>(a, st);
   if (g_tune.small == 2) return launch_gemm16<32, 32, 32, 16, 4, true>(a, st);
   if (g_tune.w16 == 1 && t256) launch_gemm16<128, 256, 64, 64, 3, true>(a, st);
@@ -1593,6 +1676,12 @@ void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint
                      cudaStream_t st) {
   if (M < 1 || K % 64 || N % 64) die("gemm_fp8w_f32_p: M=%d N=%d K=%d", M, N, K);
   G16Args a{x, K, M, K, W, S, N, N, y, nullptr, nullptr, nullptr};
+#ifdef DSGB10_SM110
+  if (use_tc5()) {
+    tc5::launch_gemm16_tc5<64, true>(a, st);
+    return;
+  }
+#endif
   // one M tile of 128 rows: W read once
   launch_gemm16<128, 64, 64, 32, 3, true>(a, st);
 }
@@ -1673,15 +1762,23 @@ bool moe_prefill_fuses(int M) {
   return g_tune.down == 0 ? P * (256 + kInterP) <= (12u << 20) : g_tune.down == 2;
 }
 
+void moe_combine_rs_raw(const comm::DevChannel& ch, const __nv_bfloat16* dout, const __nv_bfloat16* shout,
+                        const int* pos_srt, int M, int rq, int col0, int cols, __nv_bfloat16* out, size_t ld_out,
+                        cudaStream_t st, int blocks) {
+  const uint32_t W = (uint32_t)ch.world;
+  if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || (int)W * rq < M || ld_out % 4)
+    die("moe_combine_rs_raw: columns %d +%d, rq %d, M %d, world %u", col0, cols, rq, M, W);
+  CombRsArgs a{dout, shout, pos_srt, M, rq, col0, cols, out, ld_out};
+  const int max_b = pf_sm_count();
+  blocks = blocks < 1 ? 1 : blocks > max_b ? max_b : blocks;
+  k_moe_combine_rs<<<blocks, 256, 0, st>>>(ch, a, (ch.cap / W) & ~63u);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
                     __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks) {
-  if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || rq < 1 || 4 * rq < M || ld_out % 4)
-    die("moe_combine_rs: columns %d +%d, rq %d, M %d", col0, cols, rq, M);
   const MoePWs b = carve(ws, M, E);
-  CombRsArgs a{b.dout, b.shout, b.pos_srt, M, rq, col0, cols, out, ld_out};
-  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
-  k_moe_combine_rs<<<blocks, 256, 0, st>>>(ch, a, (ch.cap / 4) & ~63u);
-  CUDA_CHECK(cudaGetLastError());
+  moe_combine_rs_raw(ch, b.dout, b.shout, b.pos_srt, M, rq, col0, cols, out, ld_out, st, blocks);
 }
 
 void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
@@ -1731,13 +1828,24 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   const bool h = l2 != 0;
   // the routed scales from their code when the weights carry it (k_moe_down_g, a tuning, reads them raw)
   const bool cs13 = w.c1.code && w.c3.code, cs2 = w.c2.code != nullptr;
-  if (cfg.phases & 4)
+  if (cfg.phases & 4) {
+#ifdef DSGB10_SM110
+    if (use_tc5())
+      tc5::launch_moe_up_tc5(a, maxt, h, cs13, st);
+    else
+#endif
     launch_pdl(cs13 ? (h ? k_moe_up_p<4, true, true> : k_moe_up_p<4, false, true>)
                     : (h ? k_moe_up_p<4, true> : k_moe_up_p<4, false>),
                dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
+  }
   if (fork) CUDA_CHECK(cudaStreamWaitEvent(st, ev[1], 0));
   if (cfg.phases & 8) {  // with the combine fused, after the shared expert (above)
     const int G = g_tune.dgrp >= 0 ? g_tune.dgrp : fused ? kDownGroupF : g_tune.down_m > 0 && M >= g_tune.down_m ? 10 : kDownGroup;
+#ifdef DSGB10_SM110
+    if (use_tc5()) {
+      tc5::launch_moe_down_tc5(a, G > 0 ? G : 4, maxt, fused, h, cs2, st);
+    } else
+#endif
     if (G > 0)
       launch_down_g(a, G, maxt, fused, h, st);
     else if (fused)

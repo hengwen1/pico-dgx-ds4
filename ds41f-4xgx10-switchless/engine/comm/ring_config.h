@@ -31,9 +31,12 @@ struct RankAddr {
 // rank r's next_ip[d] and rank r+1's prev_ip[d] share a subnet.
 struct Fleet {
   std::string file;                // where it was read from
-  int gid_index = -1;              // GID_INDEX
-  std::string next_dev[kDomains];  // NEXT_DEV<d>: the device facing rank+1, on every box
-  std::string prev_dev[kDomains];  // PREV_DEV<d>: the device facing rank-1
+  int world = kRanks;              // WORLD (2 for TP=2, 4 for TP=4; default 4)
+  std::string transport = "ibv";   // TRANSPORT ("ibv" or "mgbe_zc"; default "ibv")
+  std::string mgbe_ports = "0,1,2,3";  // MGBE_PORTS for mgbe_zc (default all 4 x 25GbE rails)
+  int gid_index = -1;              // GID_INDEX (ibv only)
+  std::string next_dev[kDomains];  // NEXT_DEV<d>: the device facing rank+1, on every box (ibv only)
+  std::string prev_dev[kDomains];  // PREV_DEV<d>: the device facing rank-1 (ibv only)
   RankAddr rank[kRanks];
 };
 

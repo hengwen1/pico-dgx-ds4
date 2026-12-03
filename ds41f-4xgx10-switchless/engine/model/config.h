@@ -5,7 +5,11 @@
 
 namespace model {
 
-constexpr int kRanks = 4;
+#ifndef DSGB10_TP
+#define DSGB10_TP 4
+#endif
+constexpr int kRanks = DSGB10_TP;
+static_assert(kRanks == 2 || kRanks == 4, "DSGB10_TP must be 2 or 4");
 constexpr int kLayers = 40;
 constexpr int kDim = 5120;
 constexpr int kHc = 4;                      // residual copies (mHC)
@@ -42,10 +46,12 @@ constexpr int kUnitMul = 8;
 constexpr int kQLora = 1280, kQaPart = kQLora / kRanks;  // wq_a: 320 rows per rank
 constexpr int kHead = 512, kKvPart = kHead / kRanks;     // wkv: 128 rows per rank
 constexpr int kCompPart = kHead / kRanks;                // compressor wkv / wgate: 128 rows per rank
-constexpr int kHeads = 16;                               // query heads per rank
-constexpr int kQ = kHeads * kHead;                       // wq_b: 8192 rows per rank
-constexpr int kOGroupRows = 1024;                        // wo_a rows per group (2 groups per rank)
-constexpr int kOPart = 2 * kOGroupRows;                  // 2048 = wo_a rows = wo_b columns per rank
+constexpr int kTotalHeads = 64;
+constexpr int kHeads = kTotalHeads / kRanks;             // query heads per rank: 16 (TP=4) or 32 (TP=2)
+constexpr int kQ = kHeads * kHead;                       // wq_b: 8192 (TP=4) or 16384 (TP=2) rows per rank
+constexpr int kOGroupRows = 1024;                        // wo_a rows per group
+constexpr int kOGroups = 8 / kRanks;                     // 2 (TP=4) or 4 (TP=2) groups per rank
+constexpr int kOPart = kOGroups * kOGroupRows;           // 2048 (TP=4) or 4096 (TP=2) = wo_a rows = wo_b columns per rank
 constexpr int kWoaK = 4096;                              // wo_a input per group (8 heads x 512)
 constexpr int kIdxHeads = 32, kIdxDim = 128;             // indexer (replicated)
 constexpr int kIdxQ = kIdxHeads * kIdxDim;               // 4096
@@ -56,7 +62,7 @@ constexpr int kPoolBlocks = 2048;                        // layer 20's candidate
 constexpr int kExperts = 384, kGatePart = kExperts / kRanks;  // gate: 96 rows per rank
 constexpr int kTopK = 6;
 constexpr float kRouteScale = 1.5f;
-constexpr int kInterPart = 576;  // expert and shared-expert intermediate columns per rank (2304 / 4)
+constexpr int kInterPart = 2304 / kRanks;  // expert and shared-expert intermediate columns per rank (576 at TP=4, 1152 at TP=2)
 
 constexpr float kNormEps = 1e-20f;
 

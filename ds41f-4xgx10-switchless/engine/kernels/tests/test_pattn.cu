@@ -163,7 +163,8 @@ void test_attn_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) 
   std::vector<int> ph(R);
   for (int r = 0; r < R; ++r) ph[r] = p0 + r;
   Dev<int> pos(ph.data(), R);
-  Dev<uint16_t> q((size_t)R * 16 * 512), out_a((size_t)R * 16 * 512), out_p((size_t)R * 16 * 512);
+  Dev<uint16_t> q((size_t)R * attn::kHeads * 512), out_a((size_t)R * attn::kHeads * 512),
+      out_p((size_t)R * attn::kHeads * 512), out_s((size_t)R * attn::kHeads * 512);
   rnd_bf16(q, 3.0f);
   const int slots = R + 127;
   Dev<uint8_t> wkv((size_t)slots * 512), wsc((size_t)slots * 16), ckv((size_t)ncap * 256), csc((size_t)ncap * 32);
@@ -171,7 +172,7 @@ void test_attn_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) 
   rnd_u8(wsc, 7, winscale_lo);
   rnd_u8(ckv, 0xFF, 0);
   rnd_u8(csc, 0x1F, 0x10);
-  Dev<float> sink(16);
+  Dev<float> sink(attn::kHeads);
   rnd_f32(sink, 2.0f);
   std::vector<int> th((size_t)R * std::max(kmax, 1), -1);
   std::mt19937 rng(1234 + R);
@@ -191,16 +192,20 @@ void test_attn_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) 
   Dev<int> topk(th.data(), th.size());
   attn::Window win{wkv.p, wsc.p, -1, p0 - 127};
   attn::Compressed cc{ckv.p, csc.p, ncap};
-  Dev<float> po((size_t)16 * 16 * 512), pml((size_t)16 * 16 * 2);
+  const int max_sp = 16;
+  Dev<float> po((size_t)R * max_sp * attn::kHeads * 512), pml((size_t)R * max_sp * attn::kHeads * 2);
   std::vector<int> lh(R);
   for (int r = 0; r < R; ++r) lh[r] = std::max(win_lo, ph[r] - 127);
   Dev<int> lo(lh.data(), R);
   attn::sparse_attn(q.p, pos.p, attn::WinBounds{win_lo ? lo.p : nullptr, nullptr}, R, table.p, win, cc,
-                    kmax ? topk.p : nullptr, kmax, sink.p, out_a.p, 1, attn::AttnScratch{po.p, pml.p, 16}, 0);
+                    kmax ? topk.p : nullptr, kmax, sink.p, out_a.p, 1, attn::AttnScratch{po.p, pml.p, max_sp}, 0);
+  attn::sparse_attn(q.p, pos.p, attn::WinBounds{win_lo ? lo.p : nullptr, nullptr}, R, table.p, win, cc,
+                    kmax ? topk.p : nullptr, kmax, sink.p, out_s.p, 2 + kmax / 64, attn::AttnScratch{po.p, pml.p, max_sp}, 0);
   dsk::sparse_attn_p(q.p, pos.p, R, table.p, win, cc, kmax ? topk.p : nullptr, kmax, sink.p, out_p.p, 0, win_lo);
   CUDA_CHECK(cudaDeviceSynchronize());
-  auto ha = out_a.host(), hp = out_p.host(), hq = q.host();
+  auto ha = out_a.host(), hp = out_p.host(), hs_out = out_s.host(), hq = q.host();
   report(std::string(name) + " vs attn", cmp_bf16(hp.data(), ha.data(), ha.size()), false, false);
+  report(std::string(name) + " split vs attn", cmp_bf16(hs_out.data(), ha.data(), ha.size()), false, false);
   auto hk = wkv.host(), hs = wsc.host(), hc = ckv.host(), hcs = csc.host();
   auto ht = table.host();
   auto hsink = sink.host();
@@ -216,8 +221,8 @@ void test_attn_synth(int R, int ctx, int kmax, int winscale_lo, int win_lo = 0) 
       if (e >= 0) keys.push_back(ckv_key(hc, hcs, e));
     }
     const float* tb = reinterpret_cast<const float*>(ht.data()) + (size_t)p * 64;
-    for (int h = 0; h < 16; ++h) {
-      size_t off = ((size_t)r * 16 + h) * 512;
+    for (int h = 0; h < attn::kHeads; ++h) {
+      size_t off = ((size_t)r * attn::kHeads + h) * 512;
       auto qr = q_rope(hq.data() + off, tb);
       attn_truth(qr.data(), keys, hsink[h], tb, o);
       tr.add(o, hp.data() + off, ha.data() + off);
@@ -635,8 +640,14 @@ void test_comp_synth(int rows, int ratio, int p0) {
   dsk::compressor_project_p(x.p, w, kvd.p, scd.p, rows, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
   if (ratio > 1) {
+#ifdef DSGB10_SM110
+    // tcgen05 m128n64k16 accumulates K in a different fp32 reduction tree than mma.sync m16n8k16 (~5e-5 abs, 0 ckv diffs).
+    report(std::string(nm) + " kv proj", cmp_f32(kvd.host().data(), kva.host().data(), kva.n, 1e-4, 1e-4));
+    report(std::string(nm) + " score proj", cmp_f32(scd.host().data(), sca.host().data(), sca.n, 1e-4, 1e-4));
+#else
     report(std::string(nm) + " kv proj", cmp_f32(kvd.host().data(), kva.host().data(), kva.n, 1e-5, 1e-5));
     report(std::string(nm) + " score proj", cmp_f32(scd.host().data(), sca.host().data(), sca.n, 1e-5, 1e-5));
+#endif
   } else {
     report(std::string(nm) + " kv proj (bf16)", cmp_f32(kvd.host().data(), kva.host().data(), kva.n, 1e-2, 1e-4));
   }

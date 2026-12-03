@@ -45,6 +45,12 @@ inline bool tile_geom(Layout l, DType dt, uint32_t ndim, const uint64_t* shape, 
       else return fail("L3 is for packed e2m1 values and their ue8m0 scales");
       if (g.mat_rows % 16 || g.k % 64) return fail("L3 needs N % 16 == 0 and K % 64 == 0");
       return true;
+    case Layout::EXL3:
+      if (dt != DType::EXL3 || (ndim != 3 && ndim != 4)) return fail("EXL3 is for 3-d or 4-d packed trellis tensors");
+      if (last == 0 || last % 16 || last / 16 < 2 || last / 16 > 8) return fail("EXL3 last dim must be 16*bpw (bpw 2..8)");
+      if (shape[ndim - 2] % 8 || shape[ndim - 3] % 8) return fail("EXL3 K/16 and N/16 must be multiples of 8 (128-pt Hadamard)");
+      g = {shape[ndim - 2] * 16, shape[ndim - 3] * 16, shape[ndim - 2] * 16};
+      return true;
     case Layout::Natural: return fail("natural is not tiled");
   }
   return fail("unknown layout");

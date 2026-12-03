@@ -48,7 +48,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   CUDA_CHECK(cudaMemGetInfo(&free0, &total));
   pf = std::make_unique<Prefill>();
   Prefill& p = *pf;
-  const int M = std::max(opt.prefill_rows, kReplay), Q = q_rows(M), M4 = 4 * Q;  // CED replays 128 rows
+  const int M = std::max(opt.prefill_rows, kReplay), Q = q_rows(M), M4 = kRanks * Q;  // CED replays 128 rows
   p.cap = M, p.Q = Q;
   int mf = M;  // the largest chunk whose MoE fuses its combine: only those use ymoe and ysum
   while (mf > 1 && !dsk::moe_prefill_fuses(mf)) --mf;
@@ -63,7 +63,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.pm = dalloc<float>((size_t)Q * kHc);
   p.f_post = dalloc<float>((size_t)Q * kHc);
   p.f_comb = dalloc<float>((size_t)Q * kHc * kHc);
-  p.ysum = dalloc<float>((size_t)q_rows(mf) * kDim);
+  p.ysum = is_exl3 ? nullptr : dalloc<float>((size_t)q_rows(mf) * kDim);
   p.gl = dalloc<float>((size_t)Q * kExperts);
   p.wpf = dalloc<float>((size_t)Q * kIdxHeads);
   p.iq = dalloc<bf16>((size_t)Q * kIdxQ);
@@ -76,15 +76,15 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.ckvf = dalloc<float>((size_t)M4 * kHead);
   p.cscf = dalloc<float>((size_t)M4 * kHead);
   p.rwts = dalloc<float>((size_t)M4 * kTopK);
-  p.ymoe = dalloc<float>((size_t)4 * q_rows(mf) * kDim);
+  p.ymoe = is_exl3 ? nullptr : dalloc<float>((size_t)kRanks * q_rows(mf) * kDim);
   p.yq = dalloc<uint8_t>((size_t)M4 * kDim);
   p.ys = dalloc<uint8_t>((size_t)M4 * kDim / 32);
-  p.qq = dalloc<uint8_t>((size_t)M * kQLora);
-  p.qs = dalloc<uint8_t>((size_t)M * kQLora / 32);
-  p.oq = dalloc<uint8_t>((size_t)M * kOPart);
-  p.os = dalloc<uint8_t>((size_t)M * kOPart / 32);
-  p.oqa = dalloc<uint8_t>((size_t)M4 * kOPart);
-  p.osa = dalloc<uint8_t>((size_t)M4 * kOPart / 32);
+  p.qq = is_exl3 ? nullptr : dalloc<uint8_t>((size_t)M * kQLora);
+  p.qs = is_exl3 ? nullptr : dalloc<uint8_t>((size_t)M * kQLora / 32);
+  p.oq = is_exl3 ? nullptr : dalloc<uint8_t>((size_t)M * kOPart);
+  p.os = is_exl3 ? nullptr : dalloc<uint8_t>((size_t)M * kOPart / 32);
+  p.oqa = is_exl3 ? nullptr : dalloc<uint8_t>((size_t)M4 * kOPart);
+  p.osa = is_exl3 ? nullptr : dalloc<uint8_t>((size_t)M4 * kOPart / 32);
   p.gath = dalloc<uint8_t>((size_t)kRanks * kDim * 2);
   p.lin_kv = dalloc<uint8_t>((size_t)(M + 127) * kHead);
   p.lin_sc = dalloc<uint8_t>((size_t)(M + 127) * kHead / 32);
@@ -102,7 +102,27 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.iqw = dalloc<float>((size_t)Q * kIdxHeads);
   p.topkey = dalloc<uint16_t>((size_t)Q * kIdxTopk);
   p.poolkey = dalloc<uint16_t>((size_t)Q * kPoolBlocks);
-  p.moe_ws = dalloc<uint8_t>(dsk::moe_prefill_workspace_bytes(M, kExperts));
+  if (is_exl3) {
+    const size_t ex_ws = std::max({dsk::moe_exl3_prefill_workspace_bytes(M, kExperts, kDim, kInterPart),
+                                   dsk::gemm_exl3_p_workspace_bytes(M, kQ, kQLora),
+                                   dsk::gemm_exl3_p_workspace_bytes(M, kDim, kOPart),
+                                   dsk::gemm_exl3_p_workspace_bytes(M, kOGroupRows, kWoaK),
+                                   dsk::gemm_exl3_p_workspace_bytes(Q, kEngramN, kEngramK),
+                                   dsk::gemm_exl3_p_workspace_bytes(M, kInterPart, kDim),
+                                   dsk::gemm_exl3_p_workspace_bytes(M, kDim, kInterPart)});
+    p.moe_ws = dalloc<uint8_t>(ex_ws);
+    p.ex_omid = dalloc<bf16>((size_t)M * kOPart);
+    p.ex_omid_a = dalloc<bf16>((size_t)M4 * kOPart);
+    p.ex_y = dalloc<bf16>((size_t)M4 * kDim);
+    p.ex_sh1 = dalloc<bf16>((size_t)M * kInterPart);
+    p.ex_sh3 = dalloc<bf16>((size_t)M * kInterPart);
+    p.ex_sh_out = dalloc<bf16>((size_t)M * kDim);
+    p.ex_sh_ws = dalloc<uint8_t>(std::max(dsk::gemm_exl3_p_workspace_bytes(M, kInterPart, kDim),
+                                          dsk::gemm_exl3_p_workspace_bytes(M, kDim, kInterPart)));
+    p.ex_engram_x = dalloc<bf16>((size_t)Q * kEngramK);
+  } else {
+    p.moe_ws = dalloc<uint8_t>(dsk::moe_prefill_workspace_bytes(M, kExperts));
+  }
   {
     int lo = 0, hi = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
@@ -129,7 +149,9 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.e_part = dalloc<uint8_t>((size_t)kRanks * Q * kEngramPartBytes);
   // bf16 weights the prefill GEMMs read in the GEMV's tiled layout (tile_fp8 with 2 bytes per element),
   // and every rank's slices of the weights this rank's rows need whole (PLayer)
-  uint8_t* tmp = dalloc<uint8_t>((size_t)kHead * kDim * 2);  // a gathered compressor matrix before tiling
+  const size_t tmp_bytes = is_exl3 ? std::max((size_t)kHead * kDim * 2, (size_t)kDim * kQLora * 2)
+                                   : (size_t)kHead * kDim * 2;
+  uint8_t* tmp = dalloc<uint8_t>(tmp_bytes);
   const size_t ewb = (size_t)kEngramN * kEngramK, esb = (size_t)kEngramN / 32 * (kEngramK / 32);
   for (int L = 0; L < kLayers; ++L) {
     LayerW& w = lw[L];
@@ -142,41 +164,88 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       w.p_hcfn[h] = reinterpret_cast<uint32_t*>(dalloc<uint8_t>(dsk::hc_fn_parts_bytes()));
       dsk::hc_fn_parts(w.hc_fn[h], w.p_hcfn[h], st);
     }
-    g.wqa = dalloc<uint8_t>((size_t)kQLora * kDim);
-    g.sqa = dalloc<uint8_t>((size_t)kQLora / 32 * (kDim / 32));
-    g.wkv = dalloc<uint8_t>((size_t)kHead * kDim);
-    g.skv = dalloc<uint8_t>((size_t)kHead / 32 * (kDim / 32));
-    g.wob = dalloc<uint8_t>((size_t)kRanks * kDim * kOPart);
-    g.sob = dalloc<uint8_t>((size_t)kRanks * (kDim / 32) * (kOPart / 32));
-    if (kv_src(L)) {
-      g.ckv = dalloc<uint8_t>((size_t)kHead * kDim * 2);
-      if (w.c_wgate) g.cgate = dalloc<uint8_t>((size_t)kHead * kDim * 2);
+    if (!is_exl3) {
+      g.wqa = dalloc<uint8_t>((size_t)kQLora * kDim);
+      g.sqa = dalloc<uint8_t>((size_t)kQLora / 32 * (kDim / 32));
+      g.wkv = dalloc<uint8_t>((size_t)kHead * kDim);
+      g.skv = dalloc<uint8_t>((size_t)kHead / 32 * (kDim / 32));
+      g.wob = dalloc<uint8_t>((size_t)kRanks * kDim * kOPart);
+      g.sob = dalloc<uint8_t>((size_t)kRanks * (kDim / 32) * (kOPart / 32));
+      if (kv_src(L)) {
+        g.ckv = dalloc<uint8_t>((size_t)kHead * kDim * 2);
+        if (w.c_wgate) g.cgate = dalloc<uint8_t>((size_t)kHead * kDim * 2);
+      }
+      if (engram_layer(L) && store) g.ewkv = dalloc<uint8_t>(kRanks * ewb), g.eskv = dalloc<uint8_t>(kRanks * esb);
     }
-    if (engram_layer(L) && store) g.ewkv = dalloc<uint8_t>(kRanks * ewb), g.eskv = dalloc<uint8_t>(kRanks * esb);
   }
   if (ring) ring->barrier();
-  for (int L = 0; L < kLayers; ++L) {
-    const LayerW& w = lw[L];
-    PLayer& g = p.pl[L];
-    // L1 tiles of 8 rows and scale rows of 32 concatenate, so the gathered slices are the whole matrices
-    const comm::AgSeg ga[6] = {{w.wqa, g.wqa, (size_t)kQaPart * kDim},
-                               {w.sqa, g.sqa, (size_t)kQaPart / 32 * (kDim / 32)},
-                               {w.wkv, g.wkv, (size_t)kKvPart * kDim},
-                               {w.skv, g.skv, (size_t)kKvPart / 32 * (kDim / 32)},
-                               {w.wob, g.wob, (size_t)kDim * kOPart},
-                               {w.sob, g.sob, (size_t)(kDim / 32) * (kOPart / 32)}};
-    comm::allgather_multi(ch, ga, 6, st);
-    if (kv_src(L)) {  // this rank's 128 rows of each compressor matrix, gathered, then tiled
-      comm::allgather(ch, w.c_wkv, tmp, (size_t)kCompPart * kDim * 2, st);
-      dsk::tile_fp8(tmp, g.ckv, kHead, kDim * 2, st);
-      if (w.c_wgate) {
-        comm::allgather(ch, w.c_wgate, tmp, (size_t)kCompPart * kDim * 2, st);
-        dsk::tile_fp8(tmp, g.cgate, kHead, kDim * 2, st);
+  if (is_exl3) {
+    auto gather_cols = [&](const Exl3Mat& src, Exl3Mat& dst) {
+      const int k_tiles = src.K / 16, n_part_tiles = src.N / 16, n_full = src.N * kRanks;
+      const size_t part_rb = (size_t)n_part_tiles * 16 * src.bpw * 2;
+      const size_t full_rb = (size_t)kRanks * part_rb;
+      uint16_t* dst_tr = dalloc<uint16_t>((size_t)k_tiles * n_part_tiles * kRanks * 16 * src.bpw);
+      __half* dst_svh = dalloc<__half>((size_t)n_full);
+      comm::allgather(ch, src.trellis, tmp, (size_t)k_tiles * part_rb, st);
+      for (int r = 0; r < kRanks; ++r)
+        CUDA_CHECK(cudaMemcpy2DAsync(reinterpret_cast<uint8_t*>(dst_tr) + (size_t)r * part_rb, full_rb,
+                                     tmp + (size_t)r * k_tiles * part_rb, part_rb, part_rb, k_tiles,
+                                     cudaMemcpyDeviceToDevice, st));
+      comm::allgather(ch, src.svh, dst_svh, (size_t)src.N * 2, st);
+      dst = Exl3Mat{dst_tr, src.suh, dst_svh, n_full, src.K, src.bpw};
+    };
+    auto gather_ranks = [&](const Exl3Mat& src, Exl3Mat (&dst)[kRanks], bool gather_suh) {
+      const size_t tr_elems = (size_t)(src.K / 16) * (src.N / 16) * 16 * src.bpw;
+      uint16_t* all_tr = dalloc<uint16_t>((size_t)kRanks * tr_elems);
+      comm::allgather(ch, src.trellis, all_tr, tr_elems * 2, st);
+      if (gather_suh) {
+        __half* all_suh = dalloc<__half>((size_t)kRanks * src.K);
+        comm::allgather(ch, src.suh, all_suh, (size_t)src.K * 2, st);
+        for (int r = 0; r < kRanks; ++r)
+          dst[r] = Exl3Mat{all_tr + (size_t)r * tr_elems, all_suh + (size_t)r * src.K, src.svh, src.N, src.K, src.bpw};
+      } else {
+        __half* all_svh = dalloc<__half>((size_t)kRanks * src.N);
+        comm::allgather(ch, src.svh, all_svh, (size_t)src.N * 2, st);
+        for (int r = 0; r < kRanks; ++r)
+          dst[r] = Exl3Mat{all_tr + (size_t)r * tr_elems, src.suh, all_svh + (size_t)r * src.N, src.N, src.K, src.bpw};
       }
+    };
+    for (int L = 0; L < kLayers; ++L) {
+      const LayerW& w = lw[L];
+      PLayer& g = p.pl[L];
+      gather_cols(w.ex_wqa, g.ex_wqa);
+      gather_cols(w.ex_wkv, g.ex_wkv);
+      gather_ranks(w.ex_wob, g.ex_wob, true);
+      if (kv_src(L)) {
+        gather_cols(w.ex_ckv, g.ex_ckv);
+        if (w.ex_cgate.trellis) gather_cols(w.ex_cgate, g.ex_cgate);
+      }
+      if (engram_layer(L) && store) gather_ranks(w.ex_ewkv, g.ex_ewkv, false);
     }
-    if (engram_layer(L) && store) {
-      const comm::AgSeg ge[2] = {{w.e_wkv, g.ewkv, ewb}, {w.e_skv, g.eskv, esb}};
-      comm::allgather_multi(ch, ge, 2, st);
+  } else {
+    for (int L = 0; L < kLayers; ++L) {
+      const LayerW& w = lw[L];
+      PLayer& g = p.pl[L];
+      // L1 tiles of 8 rows and scale rows of 32 concatenate, so the gathered slices are the whole matrices
+      const comm::AgSeg ga[6] = {{w.wqa, g.wqa, (size_t)kQaPart * kDim},
+                                 {w.sqa, g.sqa, (size_t)kQaPart / 32 * (kDim / 32)},
+                                 {w.wkv, g.wkv, (size_t)kKvPart * kDim},
+                                 {w.skv, g.skv, (size_t)kKvPart / 32 * (kDim / 32)},
+                                 {w.wob, g.wob, (size_t)kDim * kOPart},
+                                 {w.sob, g.sob, (size_t)(kDim / 32) * (kOPart / 32)}};
+      comm::allgather_multi(ch, ga, 6, st);
+      if (kv_src(L)) {  // this rank's kCompPart rows of each compressor matrix, gathered, then tiled
+        comm::allgather(ch, w.c_wkv, tmp, (size_t)kCompPart * kDim * 2, st);
+        dsk::tile_fp8(tmp, g.ckv, kHead, kDim * 2, st);
+        if (w.c_wgate) {
+          comm::allgather(ch, w.c_wgate, tmp, (size_t)kCompPart * kDim * 2, st);
+          dsk::tile_fp8(tmp, g.cgate, kHead, kDim * 2, st);
+        }
+      }
+      if (engram_layer(L) && store) {
+        const comm::AgSeg ge[2] = {{w.e_wkv, g.ewkv, ewb}, {w.e_skv, g.eskv, esb}};
+        comm::allgather_multi(ch, ge, 2, st);
+      }
     }
   }
   sync();
@@ -319,10 +388,17 @@ void Model::Impl::engram_apply_p(int L, int M, int set) {
   const int n = p.n;
   if (n == 0) return;
   ops::engram_pack(p.e_gath, p.e_off[set][e] + (size_t)p.r0 * kEngramCols, n, p.e_xq, p.e_xs, st);
-  const size_t wb = (size_t)kEngramN * kEngramK, sb = (size_t)kEngramN / 32 * (kEngramK / 32);
-  dsk::Fp8Seg seg[kRanks];
-  for (int r = 0; r < kRanks; ++r) seg[r] = {g.ewkv + r * wb, g.eskv + r * sb, p.e_kv + (size_t)r * p.Q * kEngramN, kEngramN};
-  dsk::gemm_fp8_p(p.e_xq, p.e_xs, n, seg, kRanks, kEngramK, st);
+  if (is_exl3) {
+    dsk::fp8_to_bf16(p.e_xq, p.e_xs, n, kEngramK, p.ex_engram_x, st);
+    for (int r = 0; r < kRanks; ++r)
+      dsk::gemm_exl3_p(p.ex_engram_x, n, g.ex_ewkv[r].trellis, g.ex_ewkv[r].suh, g.ex_ewkv[r].svh, kEngramN, kEngramK,
+                       g.ex_ewkv[r].bpw, nullptr, p.e_kv + (size_t)r * p.Q * kEngramN, p.moe_ws, st);
+  } else {
+    const size_t wb = (size_t)kEngramN * kEngramK, sb = (size_t)kEngramN / 32 * (kEngramK / 32);
+    dsk::Fp8Seg seg[kRanks];
+    for (int r = 0; r < kRanks; ++r) seg[r] = {g.ewkv + r * wb, g.eskv + r * sb, p.e_kv + (size_t)r * p.Q * kEngramN, kEngramN};
+    dsk::gemm_fp8_p(p.e_xq, p.e_xs, n, seg, kRanks, kEngramK, st);
+  }
   for (int r = 0; r < kRanks; ++r)
     ops::engram_partial(p.x, p.e_kv + (size_t)r * p.Q * kEngramN, w.e_w, r, n, p.e_part + (size_t)r * n * kEngramPartBytes,
                         st);
@@ -372,8 +448,13 @@ void Model::Impl::index_p(int L, int a, int M) {
   const int Q = p.rq, r0 = p.r0, n = p.n;
   const int ratio = ratio_of(L), slot = idx_slot(L);
   if (n > 0) {
-    const dsk::Fp8Seg qs{w.ix_wqb, w.ix_sqb, p.iq, kIdxQ};
-    dsk::gemm_fp8_p(p.qq + (size_t)r0 * kQLora, p.qs + (size_t)r0 * kQLora / 32, n, &qs, 1, kQLora, st);
+    if (is_exl3) {
+      dsk::gemm_exl3_p(p.qr + (size_t)r0 * kQLora, n, w.ex_ix_wqb.trellis, w.ex_ix_wqb.suh, w.ex_ix_wqb.svh, kIdxQ,
+                       kQLora, w.ex_ix_wqb.bpw, nullptr, p.iq, p.moe_ws, st);
+    } else {
+      const dsk::Fp8Seg qs{w.ix_wqb, w.ix_sqb, p.iq, kIdxQ};
+      dsk::gemm_fp8_p(p.qq + (size_t)r0 * kQLora, p.qs + (size_t)r0 * kQLora / 32, n, &qs, 1, kQLora, st);
+    }
     dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
     ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);  // a bf16 F.linear, as the decode step's
     const attn::IndexKeys ik = kvs[kv_slot(kv_source(L))].keys();
@@ -442,13 +523,28 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   // this rank's rows of wq_a, wkv and the compressor (all of each), then every row by one all-gather
   const int ncomp = kv_src(L) && win_lo < 0 ? (ratio_of(L) > 1 ? 2 : 1) : 0;
   if (n > 0) {
-    const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
-                                {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
-    dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
-    if (ncomp) {
-      dsk::gemm_bf16_p(p.y, n, g.ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
-      if (ncomp > 1) dsk::gemm_bf16_p(p.y, n, g.cgate, kHead, kDim, p.cscf + (size_t)r0 * kHead, st);
-      else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);  // ratio 1: model.py projects in bf16
+    if (is_exl3) {
+      dsk::gemm_exl3_p(p.y, n, g.ex_wqa.trellis, g.ex_wqa.suh, g.ex_wqa.svh, kQLora, kDim, g.ex_wqa.bpw, nullptr,
+                       p.qa + (size_t)r0 * kQLora, p.moe_ws, st);
+      dsk::gemm_exl3_p(p.y, n, g.ex_wkv.trellis, g.ex_wkv.suh, g.ex_wkv.svh, kHead, kDim, g.ex_wkv.bpw, nullptr,
+                       p.kvx + (size_t)r0 * kHead, p.moe_ws, st);
+      if (ncomp) {
+        dsk::gemm_exl3_p(p.y, n, g.ex_ckv.trellis, g.ex_ckv.suh, g.ex_ckv.svh, kHead, kDim, g.ex_ckv.bpw,
+                         p.ckvf + (size_t)r0 * kHead, nullptr, p.moe_ws, st);
+        if (ncomp > 1)
+          dsk::gemm_exl3_p(p.y, n, g.ex_cgate.trellis, g.ex_cgate.suh, g.ex_cgate.svh, kHead, kDim, g.ex_cgate.bpw,
+                           p.cscf + (size_t)r0 * kHead, nullptr, p.moe_ws, st);
+        else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);
+      }
+    } else {
+      const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
+                                  {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
+      dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
+      if (ncomp) {
+        dsk::gemm_bf16_p(p.y, n, g.ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
+        if (ncomp > 1) dsk::gemm_bf16_p(p.y, n, g.cgate, kHead, kDim, p.cscf + (size_t)r0 * kHead, st);
+        else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);  // ratio 1: model.py projects in bf16
+      }
     }
   }
   const comm::AgSeg ag[4] = {{p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2},
@@ -468,11 +564,16 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     attn::compressor_emit(p.ckvf, p.cscf, p.pos, M, cw, attn::CompressorCarry{k.carry_kv, k.carry_sc}, rope_yarn,
                           k.compressed(), k.keys(), nullptr, 0, st);
   }
-  // queries: q_norm, act_quant, wq_b; the index layers' top-k
+  // queries: q_norm, (act_quant), wq_b; the index layers' top-k
   attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
-  dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
-  const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
-  dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
+  if (is_exl3) {
+    dsk::gemm_exl3_p(p.qr, M, w.ex_wqb.trellis, w.ex_wqb.suh, w.ex_wqb.svh, kQ, kQLora, w.ex_wqb.bpw, nullptr, p.q,
+                     p.moe_ws, st);
+  } else {
+    dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
+    const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
+    dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
+  }
   if (idx_src(L)) index_p(L, a, M);
   // attention over the window and the selected compressed entries
   const int kmax = L < 2 ? 0 : kIdxTopk;
@@ -491,23 +592,47 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   // the comm stream while this rank's own slice computes. The bf16 partials, added in rank order, are
   // the sums a reduce-scatter of every row's partials gives, for a fifth of its traffic. Then the
   // boundary on this rank's rows: mid and the FFN's input
-  dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
-  cs_after(p, st, 0);
-  const comm::A2aSeg oa[2] = {{p.oq, kOPart, p.oqa, kOPart, kOPart},
-                              {p.os, kOPart / 32, p.osa, kOPart / 32, kOPart / 32}};
-  comm::alltoall_rows(ch, oa, 2, Q, p.cs, kRsBlocks);
-  auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {
-    const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
-                          p.part + (size_t)k * Q * kDim, kDim};
-    dsk::gemm_fp8_p(xq, xs, n, &seg, 1, kOPart, st);
-  };
-  if (n > 0) wob(rank, p.oq + (size_t)r0 * kOPart, p.os + (size_t)r0 * (kOPart / 32));
-  rs_join(p, st);
-  if (n > 0) {
-    for (int k = 0; k < kRanks; ++k)
-      if (k != rank) wob(k, p.oqa + (size_t)k * Q * kOPart, p.osa + (size_t)k * Q * (kOPart / 32));
-    dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
-    boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+  if (is_exl3) {
+    for (int grp = 0; grp < kOGroups; ++grp) {
+      const Exl3Mat& wa = w.ex_woa[grp];
+      dsk::gemm_exl3_p(p.o + (size_t)grp * kWoaK, M, wa.trellis, wa.suh, wa.svh, kOGroupRows, kWoaK, wa.bpw, nullptr,
+                       p.ex_omid + (size_t)grp * kOGroupRows, p.moe_ws, st, kQ, kOPart);
+    }
+    cs_after(p, st, 0);
+    const comm::A2aSeg oa[1] = {{p.ex_omid, (size_t)kOPart * 2, p.ex_omid_a, (size_t)kOPart * 2, (size_t)kOPart * 2}};
+    comm::alltoall_rows(ch, oa, 1, Q, p.cs, kRsBlocks);
+    auto wob_ex = [&](int k, const bf16* x_in) {
+      const Exl3Mat& wb = g.ex_wob[k];
+      dsk::gemm_exl3_p(x_in, n, wb.trellis, wb.suh, wb.svh, kDim, kOPart, wb.bpw, nullptr,
+                       p.part + (size_t)k * Q * kDim, p.moe_ws, st);
+    };
+    if (n > 0) wob_ex(rank, p.ex_omid + (size_t)r0 * kOPart);
+    rs_join(p, st);
+    if (n > 0) {
+      for (int k = 0; k < kRanks; ++k)
+        if (k != rank) wob_ex(k, p.ex_omid_a + (size_t)k * Q * kOPart);
+      dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st, kRanks);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
+  } else {
+    dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+    cs_after(p, st, 0);
+    const comm::A2aSeg oa[2] = {{p.oq, kOPart, p.oqa, kOPart, kOPart},
+                                {p.os, kOPart / 32, p.osa, kOPart / 32, kOPart / 32}};
+    comm::alltoall_rows(ch, oa, 2, Q, p.cs, kRsBlocks);
+    auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {
+      const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
+                            p.part + (size_t)k * Q * kDim, kDim};
+      dsk::gemm_fp8_p(xq, xs, n, &seg, 1, kOPart, st);
+    };
+    if (n > 0) wob(rank, p.oq + (size_t)r0 * kOPart, p.os + (size_t)r0 * (kOPart / 32));
+    rs_join(p, st);
+    if (n > 0) {
+      for (int k = 0; k < kRanks; ++k)
+        if (k != rank) wob(k, p.oqa + (size_t)k * Q * kOPart, p.osa + (size_t)k * Q * (kOPart / 32));
+      dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st, kRanks);
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
   }
 }
 
@@ -519,8 +644,11 @@ static const int* pf_rsb() {
   static int b[4] = {0, kCombRsBlocks, kRsBlocks, kRsBlocks};
   if (!b[0]) {
     if (const char* e = std::getenv("DSGB10_PF_RSB")) {
+      int dev = 0, sms = 20;
+      cudaGetDevice(&dev);
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
       std::sscanf(e, "%d,%d,%d", &b[1], &b[2], &b[3]);
-      for (int i = 1; i < 4; ++i) b[i] = b[i] < 1 ? 1 : b[i] > 48 ? 48 : b[i];
+      for (int i = 1; i < 4; ++i) b[i] = b[i] < 1 ? 1 : b[i] > sms ? sms : b[i];
       std::fprintf(stderr, "pf: combine-rs blocks %d, reduce-scatter blocks %d, all-to-all blocks %d\n", b[1], b[2], b[3]);
     }
     b[0] = 1;
@@ -543,6 +671,42 @@ void Model::Impl::ffn_p(int L, int M) {
                          p.ridx + (size_t)(r0 + i0) * kTopK, p.rwts + (size_t)(r0 + i0) * kTopK, kRouteScale, st);
       });
   }
+  if (is_exl3) {
+    const comm::AgSeg ag[3] = {{p.y, p.ex_y, (size_t)Q * kDim * 2},
+                               {p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
+                               {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
+    comm::allgather_multi(ch, ag, 3, st);
+#ifdef DSGB10_NVTX
+    if (route_dump_dir() && rank == 0) dump_routes(p, L, M, st);
+#endif
+    // Overlap shared expert (w1, w3 -> SwiGLU -> w2 -> bf16 p.ex_sh_out) on side stream sb
+    // with routed MoE bucketing + W1 + W3 on main stream st.
+    fork(sb);
+    dsk::gemm_exl3_p(p.ex_y, M, w.ex_sh1.trellis, w.ex_sh1.suh, w.ex_sh1.svh, kInterPart, kDim, w.ex_sh1.bpw, nullptr,
+                     p.ex_sh1, p.ex_sh_ws, sb);
+    dsk::gemm_exl3_p(p.ex_y, M, w.ex_sh3.trellis, w.ex_sh3.suh, w.ex_sh3.svh, kInterPart, kDim, w.ex_sh3.bpw, nullptr,
+                     p.ex_sh3, p.ex_sh_ws, sb);
+    dsk::swiglu_bf16(p.ex_sh1, p.ex_sh3, p.ex_sh1, (size_t)M * kInterPart, sb);
+    dsk::gemm_exl3_p(p.ex_sh1, M, w.ex_sh2.trellis, w.ex_sh2.suh, w.ex_sh2.svh, kDim, kInterPart, w.ex_sh2.bpw, nullptr,
+                     p.ex_sh_out, p.ex_sh_ws, sb);
+
+    dsk::MoeExl3PCfg mc;
+    mc.phases = 1 | 4;  // bucket + scatter + sortpos + W1 + W3 + SwiGLU
+    dsk::moe_exl3_prefill(p.ex_y, M, p.ridx, p.rwts, kExperts, w.ex_moe, kDim, kInterPart, w.ex_moe_bpw, p.moe_ws,
+                          nullptr, st, mc);
+    join(sb);  // ensure p.ex_sh_out is ready before column-group combine_rs reads it
+    // Split DOWN into kColGroups=4 groups and overlap fused combine+reduce_scatter on high-priority comm stream p.cs
+    for (int c = 0; c < kColGroups; ++c) {
+      mc.phases = 8, mc.col0 = c * kGroupCols, mc.cols = kGroupCols;
+      dsk::moe_exl3_prefill(p.ex_y, M, p.ridx, p.rwts, kExperts, w.ex_moe, kDim, kInterPart, w.ex_moe_bpw, p.moe_ws,
+                            nullptr, st, mc);
+      cs_after(p, st, c);
+      dsk::moe_exl3_combine_rs(ch, p.moe_ws, p.ex_sh_out, M, kExperts, kDim, kInterPart, Q, mc.col0, mc.cols, p.sub,
+                               kDim, p.cs, pf_rsb()[2]);
+    }
+    rs_join(p, st);
+    if (n == 0) return;
+  } else {
   // every row's act_quant and routes for the MoE
   const comm::AgSeg ag[4] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
                              {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)},
@@ -573,6 +737,7 @@ void Model::Impl::ffn_p(int L, int M) {
   rs_join(p, st);
   if (n == 0) return;
   if (fuses) ops::f32_to_bf16(p.ysum, p.sub, n * kDim, st);
+  }
   // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
   // layer only the head's collapse
   const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;
@@ -610,7 +775,11 @@ void Model::Impl::ced_project(int M) {
   constexpr int L = 20;
   const LayerW& w = lw[L];
   if (p.n > 0) {
-    dsk::gemm_bf16_p(p.y, p.n, p.pl[L].ckv, kHead, kDim, p.ckvf + (size_t)p.r0 * kHead, st);
+    if (is_exl3)
+      dsk::gemm_exl3_p(p.y, p.n, p.pl[L].ex_ckv.trellis, p.pl[L].ex_ckv.suh, p.pl[L].ex_ckv.svh, kHead, kDim,
+                       p.pl[L].ex_ckv.bpw, p.ckvf + (size_t)p.r0 * kHead, nullptr, p.moe_ws, st);
+    else
+      dsk::gemm_bf16_p(p.y, p.n, p.pl[L].ckv, kHead, kDim, p.ckvf + (size_t)p.r0 * kHead, st);
     ops::round_bf16(p.ckvf + (size_t)p.r0 * kHead, (size_t)p.n * kHead, st);  // ratio 1: model.py projects in bf16
   }
   const comm::AgSeg ag{p.ckvf + (size_t)p.r0 * kHead, p.ckvf, (size_t)p.rq * kHead * 4};
@@ -758,7 +927,11 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     const int32_t t = hist[a + M - 1] < 0 ? 129264 : hist[a + M - 1];  // vision: -1 marks an image position
     next_in(n, 1, a + M - 1, &t, *sp);
     ops::step_in(in_h, in_ctr, fb, in_d, st);
-    if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    if (is_exl3) {
+      dsk::rmsnorm(last, norm_w, 1, kDim, kNormEps, hfin, nullptr, nullptr, st);
+      dsk::gemv_exl3(hfin, 1, ex_head.trellis, ex_head.suh, ex_head.svh, kVocabPart, kDim, ex_head.bpw, logits,
+                     nullptr, ex_xh, st);
+    } else if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
     else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
     ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st);
     n_steps = n + 1;

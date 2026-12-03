@@ -191,8 +191,14 @@ def main():
     if len(sys.argv) != 3:
         sys.exit("usage: python3 make_hashmap_stdlib.py CHECKPOINT_DIR OUT_FILE")
     ckpt, out = sys.argv[1], sys.argv[2]
-    with open(os.path.join(ckpt, "inference", "config.json")) as f:
-        cfg = json.load(f)
+    inf_cfg = os.path.join(ckpt, "inference", "config.json")
+    if os.path.exists(inf_cfg):
+        with open(inf_cfg) as f:
+            cfg = json.load(f)
+    else:
+        with open(os.path.join(ckpt, "config.json")) as f:
+            raw = json.load(f)
+        cfg = raw.get("text_config", raw)
     with open(os.path.join(ckpt, "tokenizer.json"), encoding="utf-8") as f:
         tok = json.load(f)
     lookup, vocab = token_map(tok)
@@ -222,7 +228,8 @@ def main():
         offsets.append(o)
     bound = max(1, ((2**63 - 1) // vocab) // 2)
     mults = [[v * 2 + 1 for v in integers(PCG64(10007 * lid), bound, max_ng)] for lid in layer_ids]
-    pad = lookup[cfg["engram_pad_id"]]
+    pad_id = cfg["engram_pad_id"] if "engram_pad_id" in cfg else cfg["engram_pad_token_id"]
+    pad = lookup[pad_id]
     print(f"{len(lookup)} tokens, {vocab} compressed ids, pad {pad}; layers {layer_ids}, rows {n_emb}")
     print("multipliers", mults)
 

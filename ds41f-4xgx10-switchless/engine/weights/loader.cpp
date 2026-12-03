@@ -37,7 +37,7 @@ WeightFile::WeightFile(const std::string& path, int rank, int world) : path_(pat
     DeviceTensor& t = tensors_[i];
     t.name.assign(e.name, strnlen(e.name, sizeof e.name));
     t.dtype = DType(e.dtype);
-    if (e.layout > uint32_t(Layout::L3) || (h.version < 2 && e.layout != 0)) die("%s: bad layout %u", e.name, e.layout);
+    if (e.layout > uint32_t(Layout::EXL3) || (h.version < 2 && e.layout != 0)) die("%s: bad layout %u", e.name, e.layout);
     t.layout = Layout(e.layout);
     t.ndim = int(e.ndim);
     for (uint32_t d = 0; d < e.ndim && d < 4; d++) t.shape[d] = int64_t(e.shape[d]);

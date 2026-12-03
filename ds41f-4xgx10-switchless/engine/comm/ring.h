@@ -48,6 +48,7 @@ constexpr int kSlots = 3;
 // What a kernel needs to take part in collectives. Plain data, passed by value.
 struct DevChannel {
   int rank;
+  int world;                           // active world size: 2 (TP=2) or 4 (TP=4)
   uint32_t cap;                        // max bytes of one rank's contribution
   uint8_t* src[kSlots][kRanks];        // [slot][rank]: that rank's contribution (own: send buffer)
   Flag* wait[kSlots][kNumWait];        // [slot][WaitFlag]: all equal seq ⇒ src[slot][*] complete
@@ -61,7 +62,10 @@ struct DevChannel {
 struct Options {
   std::string fleet;                   // the fleet file (ring_config.h); "": fleet.conf beside the executable
   int rank = -1;                       // -1: from the hostname (the fleet's RANK<r>_HOSTNAME)
-  size_t cap = 1 << 20;                // max bytes of one rank's contribution (region: 4 * kSlots * cap)
+  int world = 0;                       // 0: from fleet WORLD (or DSGB10_WORLD), else 4; 2 or 4
+  enum Transport { kTransportAuto, kTransportIbv, kTransportMgbeZc } transport = kTransportAuto;
+  std::string mgbe_ports;              // "": from fleet MGBE_PORTS (or DSGB10_MGBE_PORTS), default "0,1,2,3"
+  size_t cap = 1 << 20;                // max bytes of one rank's contribution (region: world * kSlots * cap)
   int port = 18620;                    // TCP bootstrap port on the ring-link addresses
   int bootstrap_timeout_s = 600;       // give up if a neighbour has not connected by then
   // Pin the proxy thread. X925 cores 5-8 are for comm proxies (9: Engram worker, 15: the engine's
@@ -129,6 +133,7 @@ class Ring {
   Ring& operator=(const Ring&) = delete;
 
   int rank() const;
+  int world() const;
   const DevChannel& dev() const;
   ProxyStats stats() const;
   const TraceRec* trace() const;       // Options::trace records, indexed by seq (valid once idle)
@@ -136,11 +141,22 @@ class Ring {
 
   // Host-side helpers over the bootstrap sockets (setup and tests only, ~100 µs).
   void barrier();
-  void allgather_host(const void* mine, void* all, size_t n);  // all = 4 × n bytes, rank order
+  void allgather_host(const void* mine, void* all, size_t n);  // all = world × n bytes, rank order
+
+  struct Backend {
+    virtual ~Backend() = default;
+    virtual int rank() const = 0;
+    virtual int world() const = 0;
+    virtual const DevChannel& dev() const = 0;
+    virtual ProxyStats stats() const = 0;
+    virtual const TraceRec* trace() const = 0;
+    virtual std::string describe() const = 0;
+    virtual void barrier() = 0;
+    virtual void allgather_host(const void* mine, void* all, size_t n) = 0;
+  };
 
  private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  std::unique_ptr<Backend> impl_;
 };
 
 int rank_from_hostname(const std::string& fleet_file = "");  // -1 if this box is not in the fleet

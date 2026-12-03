@@ -44,26 +44,48 @@ inline constexpr int kMaxEnts = 16;  // blk7: kBatchEnts / kBatchRows are batch_
 // projections as prefill GEMMs and its MoE as moe_prefill, the weights read once for every entry (~1 ulp from the
 // 15-row kernels: the drafts may differ, never the verified tokens). kCandStride: a pass's candidates per draft step.
 inline constexpr int kWideEnts = 16, kWideRows = kDraft * kWideEnts, kCandStride = kWideEnts;
-inline constexpr int kRanks = 4;
-inline constexpr int kDim = 5120, kHc = 4, kQLora = 1280;
+#ifndef DSGB10_TP
+#define DSGB10_TP 4
+#endif
+inline constexpr int kRanks = DSGB10_TP;
+inline constexpr int kDim = 5120, kHc = 4, kHcDim = kHc * kDim, kHcPart = kHcDim / kRanks;
+inline constexpr int kQLora = 1280, kQaPart = kQLora / kRanks;
+inline constexpr int kHead = 512, kKvPart = kHead / kRanks;
+inline constexpr int kHeads = 64 / kRanks, kQ = kHeads * kHead;
+inline constexpr int kOGroups = 8 / kRanks, kOGroupRows = 1024, kWoaK = 4096, kOPart = kOGroups * kOGroupRows;
 inline constexpr int kVocab = 129280, kVocabRank = kVocab / kRanks, kMarkov = 256;
-inline constexpr int kExperts = 128, kTopK = 3, kNoiseToken = 128799;
-inline constexpr int kMainK = 3 * kDim;  // main_hidden: the inputs of layers 37, 38, 39, concatenated
+inline constexpr int kExperts = 128, kGatePart = kExperts / kRanks, kTopK = 3, kNoiseToken = 128799;
+inline constexpr int kInterPart = 2304 / kRanks;
+inline constexpr int kMainK = 3 * kDim, kMainOutPart = kDim / kRanks;  // main_hidden: layers 37, 38, 39
 // stack4: the confidence MLP's shape (Draft::enable_cf): 3 scalars a depth in, one hidden layer, a logit a depth out
 inline constexpr int kCfD = kDraftModel;  // blk7: the MLP's depths (deeper drafts keep the shipped head's logit)
 inline constexpr int kCfIn = 3 * kCfD, kCfHid = 64;
 inline constexpr int kCfWords = 2 * kCfIn + kCfHid * kCfIn + kCfHid + kCfD * kCfHid + kCfD + kCfD;
 
+struct Exl3Mat {
+  const uint16_t* trellis = nullptr;
+  const __half* suh = nullptr;
+  const __half* svh = nullptr;
+  int N = 0, K = 0, bpw = 0;
+};
+
 // One block's tensors on this rank (docs/layout.md: names, cuts and tile layouts).
 struct BlockW {
   const uint8_t *wq_a, *wq_a_s, *wkv, *wkv_s, *wq_b, *wq_b_s, *wo_a, *wo_a_s, *wo_b, *wo_b_s;  // e4m3 L1, ue8m0
   const uint16_t *q_norm, *kv_norm, *attn_norm, *ffn_norm;
-  const float* sink;                               // [16]: this rank's heads
-  const float *attn_fn, *attn_base, *attn_scale;  // mHC; fn [24][5120]: this rank's copy of the stream
+  const float* sink;                               // [kHeads]: this rank's heads
+  const float *attn_fn, *attn_base, *attn_scale;  // mHC; fn [24][kHcPart]: this rank's slice of the stream
   const float *ffn_fn, *ffn_base, *ffn_scale;
-  const uint8_t* gate;     // bf16 [32][5120] L2: this rank's 32 experts' router rows
-  const float* gate_bias;  // [128]
-  dsk::MoeWeights moe;     // the 128 experts' and the shared expert's 576-row slices
+  const uint8_t* gate;     // bf16 [kGatePart][5120] L2 (or null for EXL3 F16 raw)
+  const float* gate_bias;  // [128] fp32 (or converted from gate_bias_f16 in bind_spec)
+  dsk::MoeWeights moe;     // FP4/FP8 experts + shared expert
+  // EXL3 weights (used when Weights::is_exl3 is true)
+  Exl3Mat ex_wqa, ex_wkv, ex_wqb, ex_woa[4], ex_wob;
+  dsk::Exl3MoeWeights ex_moe{};
+  int ex_moe_bpw = 0;
+  Exl3Mat ex_sh1, ex_sh3, ex_sh2;
+  const __half* gate_f16 = nullptr;       // raw F16 [kGatePart][5120] (converted to BF16 L2 gate_all in bind_spec)
+  const __half* gate_bias_f16 = nullptr;  // raw F16 [128] (converted to F32 gate_bias in bind_spec)
   // Optional, whole on every rank (the runner gathers them once): the mHC projections over all 4 copies of
   // the stream, [24][20480], and all 128 router rows, bf16 [128][5120] L2. Given, the pass computes every
   // rank's projection chunks and router logits itself, bit for bit what the gathers would bring, without
@@ -72,14 +94,19 @@ struct BlockW {
   const uint8_t* gate_all = nullptr;
 };
 struct Weights {
+  bool is_exl3 = false;
   BlockW b[kBlocks];
-  const uint8_t *main_proj, *main_proj_s;  // e4m3 [1280][15360] L1 (this rank's outputs), ue8m0 [40][480]
+  const uint8_t *main_proj, *main_proj_s;  // e4m3 [kMainOutPart][15360] L1, ue8m0
+  Exl3Mat ex_main_proj;                    // EXL3 [kMainOutPart][15360]
   const uint16_t *main_norm, *norm;        // mtp.0.main_norm; mtp.2.norm (the head's)
   const uint16_t* embed;                   // bf16 [129280][5120], the main model's (replicated)
-  const uint8_t* head;                     // bf16 [32320][5120] L2, the main model's vocab slice
+  const uint8_t* head;                     // bf16 [kVocabRank][5120] L2 (or null for EXL3)
+  Exl3Mat ex_head;                         // EXL3 [kVocabRank][5120]
   const uint16_t* markov_embed;            // bf16 [129280][256] (replicated)
-  const uint8_t* markov_head;              // bf16 [32320][256] L2, the same vocab slice
-  const uint16_t* conf;                    // bf16 [5376]: confidence_head.proj
+  const uint8_t* markov_head;              // bf16 [kVocabRank][256] L2 (or converted from markov_head_f16)
+  const __half* markov_head_f16 = nullptr; // raw F16 [kVocabRank][256] (EXL3 checkpoint)
+  const uint16_t* conf;                    // bf16 [5376]: confidence_head.proj (or converted from conf_f16)
+  const __half* conf_f16 = nullptr;        // raw F16 [5376] (EXL3 checkpoint)
   // Optional: an FP8 copy of the head slice (head_fp8()), which the pass then reads instead, half the bytes.
   // The drafts' arithmetic changes with it; the tokens of a spec decode cannot.
   const uint8_t *head8 = nullptr, *head8_s = nullptr;  // e4m3 [32320][5120] L1, ue8m0 [1010][160]

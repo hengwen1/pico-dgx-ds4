@@ -773,7 +773,11 @@ void dispatch16rgx(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 // l's own 16 bytes of each step, no scales), S stages per warp requested before the PDL wait; per
 // tile one barrier and k_gemv16's fixed-order sum over the slices, so the bits are k_gemv16's.
 constexpr int kRingS[] = {16, 12, 8, 4};
+#ifdef DSGB10_SM110
+constexpr size_t kRingBudget = 192 * 1024;  // Thor: 228 KiB SMEM/SM
+#else
 constexpr size_t kRingBudget = 80 * 1024;  // as gemv_fp8.cu: hc_project's 16 KB still fits on the SM
+#endif
 
 size_t g16p_smem(int S, int wk, int M, int K, bool norm) {
   return (size_t)wk * S * 512 + (size_t)std::max(2 * wk * 64, 264) * sizeof(float) + (norm ? (size_t)M * (K + 32) * 2 : 0);
@@ -851,12 +855,22 @@ int sm_count() {
   return n;
 }
 
+int max_optin_smem() {
+  static const int n = [] {
+    int d = 0, c = 0;
+    CUDA_CHECK(cudaGetDevice(&d));
+    CUDA_CHECK(cudaDeviceGetAttribute(&c, cudaDevAttrMaxSharedMemoryPerBlockOptin, d));
+    return c > 0 ? c : 99 * 1024;
+  }();
+  return n;
+}
+
 template <int S, bool NORM>
 void launch16p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* yf, __nv_bfloat16* yb, int wk,
                int ctas, size_t smem, bool pdl, const NormIn& nin, cudaStream_t st) {
   static bool attr = false;
   if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_gemv16p<S, NORM>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024));
+    CUDA_CHECK(cudaFuncSetAttribute(k_gemv16p<S, NORM>, cudaFuncAttributeMaxDynamicSharedMemorySize, max_optin_smem()));
     CUDA_CHECK(cudaFuncSetAttribute(k_gemv16p<S, NORM>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared));
     attr = true;
@@ -881,7 +895,7 @@ bool persist16(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, fl
     if (S == 0) S = 4;
   }
   const size_t smem = g16p_smem(S, wk, M, K, NORM);
-  if (smem > 99 * 1024) return false;
+  if (smem > (size_t)max_optin_smem()) return false;
   if (wk > 16 || wk > 2 * K / 64) die("gemv16: persistent kernel, wk=%d S=%d", wk, S);
   switch (S) {
     case 16: launch16p<16, NORM>(x, M, W, N, K, yf, yb, wk, ctas, smem, cfg.pdl, nin, st); break;

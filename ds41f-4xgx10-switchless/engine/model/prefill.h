@@ -16,7 +16,7 @@ inline uint8_t* snap_sc(uint8_t* b, int L) { return b + kLayers * kSnapKv + L * 
 // but for the last ranks): their residual stream, mixes, sublayer boundaries and the row-split work.
 // Arrays of every row have 4q rows, rank r's at row r q, so that all-gathers fill them in place; the
 // rows past M are padding.
-inline int q_rows(int M) { return ((M + 3) / 4 + 7) & ~7; }
+inline int q_rows(int M) { return ((M + kRanks - 1) / kRanks + 7) & ~7; }
 
 // CED (docs/ced.md): the decoder replays the last kReplay positions. Its input is layer 20's input as
 // the encoder left it, kept per position (slot = position mod kReplay) in records of kCedRow bytes: the
@@ -31,15 +31,23 @@ constexpr size_t kCedX = 0, kCedY = kCedX + (size_t)kHcDim * 2, kCedYq = kCedY +
 // The MoE's down and combine run in column groups, and each group's reduce-scatter goes out on the
 // comm stream while the next group computes.
 constexpr int kColGroups = 4, kGroupCols = kDim / kColGroups;
+#ifdef DSGB10_SM110
+constexpr int kRsBlocks = 4;       // Thor (20 SMs): keep most SMs computing alongside reduce-scatter
+constexpr int kCombRsBlocks = 16;  // blocks of 256 threads of the MoE's combine fused into its reduce-scatter
+#else
 constexpr int kRsBlocks = 8;  // blocks of a column group's reduce-scatter (the rest of the GPU keeps computing)
 constexpr int kCombRsBlocks = 32;  // blocks of 256 threads of the MoE's combine fused into its reduce-scatter
+#endif
 
 // Weights the sequence-parallel parts need whole: every rank's slices, gathered on the first prefill.
 struct PLayer {
   uint8_t *wqa = nullptr, *sqa = nullptr, *wkv = nullptr, *skv = nullptr;  // wq_a [1280], wkv [512] (L1), scales
   uint8_t *ckv = nullptr, *cgate = nullptr;  // compressor wkv / wgate [512] (kv sources), bf16 tiled (L2)
-  uint8_t *ewkv = nullptr, *eskv = nullptr;  // Engram wkv: [rank][6400] (L1), scales [rank][200][192]
-  uint8_t *wob = nullptr, *sob = nullptr;    // wo_b: [rank][5120][2048] (L1, each rank's K slice), scales
+  uint8_t *ewkv = nullptr, *eskv = nullptr;  // Engram wkv: [rank][kEngramN] (L1), scales
+  uint8_t *wob = nullptr, *sob = nullptr;    // wo_b: [rank][5120][kOPart] (L1, each rank's K slice), scales
+  // EXL3 gathered weights (when is_exl3)
+  Exl3Mat ex_wqa{}, ex_wkv{}, ex_ckv{}, ex_cgate{};
+  Exl3Mat ex_wob[kRanks]{}, ex_ewkv[kRanks]{};
 };
 
 struct Prefill {
@@ -83,6 +91,10 @@ struct Prefill {
   int e_pos0[2] = {-1, -1}, e_n[2] = {0, 0};  // the positions of each set's pending lookups (-1: none)
   int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
   std::vector<uint32_t> ids[2];
+  // EXL3 prefill scratch (allocated in prefill_alloc when is_exl3)
+  bf16 *ex_omid = nullptr, *ex_omid_a = nullptr, *ex_y = nullptr;
+  bf16 *ex_sh1 = nullptr, *ex_sh3 = nullptr, *ex_sh_out = nullptr, *ex_engram_x = nullptr;
+  void* ex_sh_ws = nullptr;
   PLayer pl[kLayers];
 };
 

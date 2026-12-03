@@ -165,11 +165,10 @@ __device__ __forceinline__ void bf16x8_to_f32(uint4 v, float f[8]) {
   }
 }
 
-// Fixed-order sum of the 16-byte chunk at byte offset off: ((c0 + c1) + c2) + c3 in fp32.
+// Fixed-order sum of the 16-byte chunk at byte offset off: rank order 0..world-1 in fp32.
 __device__ __forceinline__ void sum8_bf16(const DevChannel& ch, uint64_t s, size_t off, float out[8]) {
   bf16x8_to_f32(ld_cv16(src(ch, s, 0) + off), out);
-#pragma unroll
-  for (int k = 1; k < kRanks; k++) {
+  for (int k = 1; k < ch.world; k++) {
     float f[8];
     bf16x8_to_f32(ld_cv16(src(ch, s, k) + off), f);
 #pragma unroll
@@ -179,8 +178,7 @@ __device__ __forceinline__ void sum8_bf16(const DevChannel& ch, uint64_t s, size
 __device__ __forceinline__ float4 sum4_f32(const DevChannel& ch, uint64_t s, size_t off) {
   uint4 v = ld_cv16(src(ch, s, 0) + off);
   float4 a = make_float4(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z), __uint_as_float(v.w));
-#pragma unroll
-  for (int k = 1; k < kRanks; k++) {
+  for (int k = 1; k < ch.world; k++) {
     v = ld_cv16(src(ch, s, k) + off);
     a.x += __uint_as_float(v.x);
     a.y += __uint_as_float(v.y);

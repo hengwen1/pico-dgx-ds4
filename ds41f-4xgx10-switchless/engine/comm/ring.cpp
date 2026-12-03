@@ -376,12 +376,15 @@ inline void io_fence() { asm volatile("dmb osh" ::: "memory"); }
 
 }  // namespace
 
-// ---------------------------------------------------------------- Ring
+// Implemented in ring_mgbe.cpp (4 x 25GbE /dev/mgbe_zc zero-copy TP=2 backend).
+std::unique_ptr<Ring::Backend> make_mgbe_ring(const Options& o);
 
-struct Ring::Impl {
+// ---------------------------------------------------------------- Ring (IBv / loopback backend)
+
+struct IbvBackend final : public Ring::Backend {
   Options opt;
   const Fleet* F = nullptr;  // the fleet file (ring mode, or to find the rank)
-  int rank = 0, next = 0, prev = 0;
+  int rank_ = 0, world_ = kRanks, next = 0, prev = 0;
   Layout L;
   HostRegion region;
   uint8_t* base = nullptr;
@@ -411,7 +414,7 @@ struct Ring::Impl {
   void stat_step();
   void stat_print();
   int sock_next = -1, sock_prev = -1, sock_listen = -1;
-  DevChannel dev{};
+  DevChannel dev_{};
   unsigned long long* d_seq = nullptr;
   unsigned int* d_counters = nullptr;
   std::thread proxy;
@@ -423,6 +426,18 @@ struct Ring::Impl {
   ProxyStats st{};
   std::vector<TraceRec> tr;
   uint64_t next_arrival = 1;
+
+  explicit IbvBackend(const Options& o);
+  ~IbvBackend() override;
+
+  int rank() const override { return rank_; }
+  int world() const override { return world_; }
+  const DevChannel& dev() const override { return dev_; }
+  ProxyStats stats() const override { return st; }
+  const TraceRec* trace() const override { return tr.empty() ? nullptr : tr.data(); }
+  std::string describe() const override;
+  void barrier() override;
+  void allgather_host(const void* mine, void* all, size_t n) override;
 
   Flag* flag(int p, int k) { return (Flag*)(base + L.flag(p, k)); }
 
@@ -440,140 +455,165 @@ int rank_from_hostname(const std::string& fleet_file) {
   char h[256] = {0};
   gethostname(h, sizeof h - 1);
   const Fleet& F = fleet(fleet_file);
-  for (int r = 0; r < kRanks; r++)
+  for (int r = 0; r < F.world; r++)
     if (!F.rank[r].hostname.empty() && F.rank[r].hostname == h) return r;
   return -1;
 }
 
-Ring::Ring(const Options& o) : impl_(new Impl) {
-  Impl& I = *impl_;
-  I.opt = o;
+IbvBackend::IbvBackend(const Options& o) {
+  opt = o;
   const bool net = o.mode == Options::kRing;
   if (net) {
     const char* e = std::getenv("DSGB10_RING_DIRECT");
     const int v = o.direct >= 0 ? o.direct : (e ? atoi(e) : 0);
-    I.direct = v != 0;
-    I.merge = v >= 2;
+    direct = v != 0;
+    merge = v >= 2;
     const char* b = std::getenv("DSGB10_RING_RSBAL");
-    I.rs_bal = o.rs_bal >= 0 ? o.rs_bal : (b ? atoi(b) : 0);
+    rs_bal = o.rs_bal >= 0 ? o.rs_bal : (b ? atoi(b) : 0);
     const char* cs = std::getenv("DSGB10_COMM_STATS");
-    I.stats_s = o.stats_s >= 0 ? o.stats_s : (cs ? atoi(cs) : 0);
+    stats_s = o.stats_s >= 0 ? o.stats_s : (cs ? atoi(cs) : 0);
   }
-  if (net || o.rank < 0) I.F = &fleet(o.fleet);
-  if (o.rank >= kRanks) die("comm: rank %d, but the ring has %d", o.rank, kRanks);
-  I.rank = o.rank >= 0 ? o.rank : rank_from_hostname(o.fleet);
-  if (I.rank < 0) {
+  if (net || o.rank < 0) F = &fleet(o.fleet);
+  const char* ew = std::getenv("DSGB10_WORLD");
+  world_ = o.world > 0 ? o.world : (ew && *ew ? atoi(ew) : (F ? F->world : kRanks));
+  if (world_ != 2 && world_ != 4) die("comm: bad world=%d (must be 2 or 4)", world_);
+  if (net && world_ != kRanks) die("comm: ibv ring transport requires world=4 (use TRANSPORT=mgbe_zc for TP=2)");
+  if (o.rank >= world_) die("comm: rank %d, but world has %d", o.rank, world_);
+  rank_ = o.rank >= 0 ? o.rank : rank_from_hostname(o.fleet);
+  if (rank_ < 0) {
     char h[256] = {0};
     gethostname(h, sizeof h - 1);
-    die("comm: this host, %s, is no RANK<r>_HOSTNAME in the fleet file %s (or pass --rank)", h, I.F->file.c_str());
+    die("comm: this host, %s, is no RANK<r>_HOSTNAME in the fleet file %s (or pass --rank)", h, F->file.c_str());
   }
-  I.next = (I.rank + 1) % kRanks;
-  I.prev = (I.rank + kRanks - 1) % kRanks;
+  next = (rank_ + 1) % kRanks;
+  prev = (rank_ + kRanks - 1) % kRanks;
   CUDA_CHECK(cudaFree(nullptr));  // create the primary context the driver calls below use
   CU_CHECK(cuInit(0));
-  I.L = make_layout(o.cap);
-  I.region = alloc_region(I.L.total);
-  I.base = (uint8_t*)I.region.ptr;
+  L = make_layout(o.cap);
+  region = alloc_region(L.total);
+  base = (uint8_t*)region.ptr;
   if (net) {
-    const Fleet& F = *I.F;
-    const RankAddr& me = F.rank[I.rank];
-    const std::string key = "RANK" + std::to_string(I.rank) + "_";
+    const RankAddr& me = F->rank[rank_];
+    const std::string key = "RANK" + std::to_string(rank_) + "_";
     std::random_device rd;
     for (int d = 0; d < kDomains; d++) {
       const std::string dd = std::to_string(d);
-      open_link(I.to_next[d], F.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
-                I.region.ptr, I.region.size, rd());
-      open_link(I.to_prev[d], F.prev_dev[d].c_str(), F.gid_index, me.prev_ip[d], key + "PREV_IP" + dd, F.file,
-                I.region.ptr, I.region.size, rd());
+      open_link(to_next[d], F->next_dev[d].c_str(), F->gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F->file,
+                region.ptr, region.size, rd());
+      open_link(to_prev[d], F->prev_dev[d].c_str(), F->gid_index, me.prev_ip[d], key + "PREV_IP" + dd, F->file,
+                region.ptr, region.size, rd());
       // The opposite rank is reached through the next-facing device: in a switched fleet every peer is on it.
-      if (I.direct)
-        open_link(I.to_opp[d], F.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
-                  I.region.ptr, I.region.size, rd());
+      if (direct)
+        open_link(to_opp[d], F->next_dev[d].c_str(), F->gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F->file,
+                  region.ptr, region.size, rd());
     }
-    I.bootstrap();
+    bootstrap();
     for (int d = 0; d < kDomains; d++) {
-      connect_link(I.to_next[d], F.next_dev[d].c_str(), F.gid_index);
-      connect_link(I.to_prev[d], F.prev_dev[d].c_str(), F.gid_index);
-      if (I.direct) connect_link(I.to_opp[d], F.next_dev[d].c_str(), F.gid_index);
+      connect_link(to_next[d], F->next_dev[d].c_str(), F->gid_index);
+      connect_link(to_prev[d], F->prev_dev[d].c_str(), F->gid_index);
+      if (direct) connect_link(to_opp[d], F->next_dev[d].c_str(), F->gid_index);
     }
   }
-  CUDA_CHECK(cudaMalloc(&I.d_seq, 2 * sizeof(unsigned long long)));
-  CUDA_CHECK(cudaMalloc(&I.d_counters, 2 * sizeof(unsigned int)));
-  CUDA_CHECK(cudaMemset(I.d_seq, 0, 2 * sizeof(unsigned long long)));
-  CUDA_CHECK(cudaMemset(I.d_counters, 0, 2 * sizeof(unsigned int)));
+  CUDA_CHECK(cudaMalloc(&d_seq, 2 * sizeof(unsigned long long)));
+  CUDA_CHECK(cudaMalloc(&d_counters, 2 * sizeof(unsigned int)));
+  CUDA_CHECK(cudaMemset(d_seq, 0, 2 * sizeof(unsigned long long)));
+  CUDA_CHECK(cudaMemset(d_counters, 0, 2 * sizeof(unsigned int)));
 
-  DevChannel& D = I.dev;
-  D.rank = I.rank;
-  D.cap = (uint32_t)I.L.cap;
+  DevChannel& D = dev_;
+  D.rank = rank_;
+  D.world = world_;
+  D.cap = (uint32_t)L.cap;
   for (int p = 0; p < kSlots; p++) {
-    D.src[p][I.rank] = I.base + I.L.send[p];
-    D.src[p][I.prev] = I.base + I.L.from_prev[p];
-    D.src[p][I.next] = I.base + I.L.from_next[p];
-    D.src[p][(I.rank + 2) % kRanks] = I.base + I.L.opp[p];
-    D.wait[p][kWaitPrevA] = I.flag(p, kFromPrevA);
-    D.wait[p][kWaitPrevB] = I.flag(p, kFromPrevB);
-    D.wait[p][kWaitNextA] = I.flag(p, kFromNextA);
-    D.wait[p][kWaitNextB] = I.flag(p, kFromNextB);
-    D.wait[p][kWaitOpp0] = I.flag(p, kOpp0);
-    D.wait[p][kWaitOpp1] = I.flag(p, kOpp1);
-    D.post[p] = I.flag(p, kPost);
+    D.src[p][rank_] = base + L.send[p];
+    D.src[p][prev] = base + L.from_prev[p];
+    D.src[p][next] = base + L.from_next[p];
+    D.src[p][(rank_ + 2) % kRanks] = base + L.opp[p];
+    D.wait[p][kWaitPrevA] = flag(p, kFromPrevA);
+    D.wait[p][kWaitPrevB] = flag(p, kFromPrevB);
+    D.wait[p][kWaitNextA] = flag(p, kFromNextA);
+    D.wait[p][kWaitNextB] = flag(p, kFromNextB);
+    D.wait[p][kWaitOpp0] = flag(p, kOpp0);
+    D.wait[p][kWaitOpp1] = flag(p, kOpp1);
+    D.post[p] = flag(p, kPost);
   }
-  D.seq = I.d_seq;
-  D.ready = I.d_seq + 1;
-  D.arrive = I.d_counters;
-  D.depart = I.d_counters + 1;
+  D.seq = d_seq;
+  D.ready = d_seq + 1;
+  D.arrive = d_counters;
+  D.depart = d_counters + 1;
 
-  I.tr.assign(o.trace > 0 ? o.trace + 2 : 0, TraceRec{});
+  tr.assign(o.trace > 0 ? o.trace + 2 : 0, TraceRec{});
   barrier();  // every QP is ready to receive before anyone sends
-  if (o.mode != Options::kLoopNone) I.proxy = std::thread([&I] {
-    if (I.opt.proxy_cpu >= 0) {
+  if (o.mode != Options::kLoopNone) proxy = std::thread([this] {
+    if (opt.proxy_cpu >= 0) {
+      int cpu = opt.proxy_cpu;
+      long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+      if (ncpu > 0 && cpu >= ncpu) cpu %= (int)ncpu;
       cpu_set_t cs;
       CPU_ZERO(&cs);
-      CPU_SET(I.opt.proxy_cpu, &cs);
+      CPU_SET(cpu, &cs);
       pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
     }
-    if (I.opt.mode == Options::kRing) I.proxy_loop();
-    else I.loopback_loop();
+    if (opt.mode == Options::kRing) proxy_loop();
+    else loopback_loop();
   });
   barrier();
-  if (o.verbose || I.direct)
-    std::fprintf(stderr, "comm: rank %d (%s) up, region %zu bytes, cap %zu, mtu %d%s\n", I.rank,
-                 I.F ? I.F->rank[I.rank].name.c_str() : "loop", I.region.size, I.L.cap,
-                 128 << I.to_next[0].mtu,
-                 I.direct ? (I.merge ? ", direct to the opposite rank (no relays), merged small writes" : ", direct to the opposite rank (no relays)") : "");
-  if (I.rs_bal || I.stats_s)
-    std::fprintf(stderr, "comm: rank %d reduce-scatter domain balance %d%s, stats every %d s\n", I.rank, I.rs_bal,
-                 I.direct ? "" : " (ignored: not direct)", I.stats_s);
+  if (o.verbose || direct)
+    std::fprintf(stderr, "comm: rank %d/%d (%s) up, region %zu bytes, cap %zu, mtu %d%s\n", rank_, world_,
+                 F ? F->rank[rank_].name.c_str() : "loop", region.size, L.cap,
+                 128 << to_next[0].mtu,
+                 direct ? (merge ? ", direct to the opposite rank (no relays), merged small writes" : ", direct to the opposite rank (no relays)") : "");
+  if (rs_bal || stats_s)
+    std::fprintf(stderr, "comm: rank %d reduce-scatter domain balance %d%s, stats every %d s\n", rank_, rs_bal,
+                 direct ? "" : " (ignored: not direct)", stats_s);
 }
 
-Ring::~Ring() {
-  Impl& I = *impl_;
+IbvBackend::~IbvBackend() {
   barrier();
-  I.stop = true;
-  if (I.proxy.joinable()) I.proxy.join();
+  stop = true;
+  if (proxy.joinable()) proxy.join();
   barrier();
   for (int d = 0; d < kDomains; d++) {
-    close_link(I.to_next[d]);
-    close_link(I.to_prev[d]);
-    if (I.to_opp[d].ctx) close_link(I.to_opp[d]);
+    close_link(to_next[d]);
+    close_link(to_prev[d]);
+    if (to_opp[d].ctx) close_link(to_opp[d]);
   }
-  free_region(I.region);
-  cudaFree(I.d_seq);
-  cudaFree(I.d_counters);
-  if (I.sock_next >= 0) close(I.sock_next);
-  if (I.sock_prev >= 0) close(I.sock_prev);
-  if (I.sock_listen >= 0) close(I.sock_listen);
+  free_region(region);
+  cudaFree(d_seq);
+  cudaFree(d_counters);
+  if (sock_next >= 0) close(sock_next);
+  if (sock_prev >= 0) close(sock_prev);
+  if (sock_listen >= 0) close(sock_listen);
 }
 
-int Ring::rank() const { return impl_->rank; }
-const DevChannel& Ring::dev() const { return impl_->dev; }
-ProxyStats Ring::stats() const { return impl_->st; }
-const TraceRec* Ring::trace() const { return impl_->tr.empty() ? nullptr : impl_->tr.data(); }
+Ring::Ring(const Options& o) {
+  bool use_mgbe = false;
+  if (o.mode == Options::kRing) {
+    if (o.transport == Options::kTransportMgbeZc) {
+      use_mgbe = true;
+    } else if (o.transport == Options::kTransportAuto) {
+      const char* et = std::getenv("DSGB10_TRANSPORT");
+      if (et && !strcmp(et, "mgbe_zc")) use_mgbe = true;
+      else if (!et || !*et) use_mgbe = (fleet(o.fleet).transport == "mgbe_zc");
+    }
+  }
+  if (use_mgbe) impl_ = make_mgbe_ring(o);
+  else impl_ = std::make_unique<IbvBackend>(o);
+}
+
+Ring::~Ring() = default;
+int Ring::rank() const { return impl_->rank(); }
+int Ring::world() const { return impl_->world(); }
+const DevChannel& Ring::dev() const { return impl_->dev(); }
+ProxyStats Ring::stats() const { return impl_->stats(); }
+const TraceRec* Ring::trace() const { return impl_->trace(); }
+std::string Ring::describe() const { return impl_->describe(); }
+void Ring::barrier() { impl_->barrier(); }
+void Ring::allgather_host(const void* mine, void* all, size_t n) { impl_->allgather_host(mine, all, n); }
 
 // Rank r listens on its address towards r-1 and connects to r+1's address towards r: both on the
 // cable between them. The two sockets then carry the QP details for both domains.
-void Ring::Impl::bootstrap() {
-  sock_listen = tcp_listen(F->rank[rank].prev_ip[0].c_str(), opt.port);
+void IbvBackend::bootstrap() {
+  sock_listen = tcp_listen(F->rank[rank_].prev_ip[0].c_str(), opt.port);
   sock_next = tcp_connect(F->rank[next].prev_ip[0].c_str(), opt.port, opt.bootstrap_timeout_s);
   sock_prev = tcp_accept(sock_listen, opt.bootstrap_timeout_s);
   PeerInfo mine_next[kDomains], mine_prev[kDomains], theirs_next[kDomains], theirs_prev[kDomains];
@@ -581,7 +621,7 @@ void Ring::Impl::bootstrap() {
     mine_next[d] = to_next[d].me;
     mine_prev[d] = to_prev[d].me;
   }
-  int32_t hello[3] = {rank, (int32_t)L.cap, direct ? 1 : 0}, got_n[3], got_p[3];
+  int32_t hello[3] = {rank_, (int32_t)L.cap, direct ? 1 : 0}, got_n[3], got_p[3];
   send_all(sock_next, hello, sizeof hello);
   send_all(sock_prev, hello, sizeof hello);
   recv_all(sock_next, got_n, sizeof got_n);
@@ -611,51 +651,50 @@ void Ring::Impl::bootstrap() {
 }
 
 // Token twice round the ring: the first lap proves everyone arrived, the second releases them.
-void Ring::barrier() {
-  Impl& I = *impl_;
-  if (I.opt.mode != Options::kRing) return;
+void IbvBackend::barrier() {
+  if (opt.mode != Options::kRing) return;
   char t = 0;
   for (int lap = 0; lap < 2; lap++) {
-    if (I.rank == 0) {
-      send_all(I.sock_next, &t, 1);
-      recv_all(I.sock_prev, &t, 1);
+    if (rank_ == 0) {
+      send_all(sock_next, &t, 1);
+      recv_all(sock_prev, &t, 1);
     } else {
-      recv_all(I.sock_prev, &t, 1);
-      send_all(I.sock_next, &t, 1);
+      recv_all(sock_prev, &t, 1);
+      send_all(sock_next, &t, 1);
     }
   }
 }
 
-void Ring::allgather_host(const void* mine, void* all, size_t n) {
-  Impl& I = *impl_;
-  if (I.opt.mode != Options::kRing) {
-    for (int k = 0; k < kRanks; k++) memcpy((char*)all + k * n, mine, n);
+void IbvBackend::allgather_host(const void* mine, void* all, size_t n) {
+  if (opt.mode != Options::kRing) {
+    for (int k = 0; k < world_; k++) memcpy((char*)all + k * n, mine, n);
     return;
   }
   if (n > 65536) die("allgather_host: %zu bytes is too large for the bootstrap sockets", n);
   char* a = (char*)all;
-  memcpy(a + I.rank * n, mine, n);
+  memcpy(a + rank_ * n, mine, n);
   for (int step = 0; step < kRanks - 1; step++) {
-    int out = (I.rank - step + kRanks) % kRanks, in = (I.rank - step - 1 + kRanks) % kRanks;
-    send_all(I.sock_next, a + out * n, n);
-    recv_all(I.sock_prev, a + in * n, n);
+    int out = (rank_ - step + kRanks) % kRanks, in = (rank_ - step - 1 + kRanks) % kRanks;
+    send_all(sock_next, a + out * n, n);
+    recv_all(sock_prev, a + in * n, n);
   }
 }
 
-std::string Ring::describe() const {
-  Impl& I = *impl_;
+std::string IbvBackend::describe() const {
   char b[1024];
   int o = snprintf(b, sizeof b,
                    "rank %d proxy: next_post %lu relay(prev %lu next %lu) done(prev %lu next %lu) posted %lu "
                    "relays %lu/%lu waits %lu retries %lu\n",
-                   I.rank, I.next_post, I.next_relay_prev, I.next_relay_next, I.done_relay_prev,
-                   I.done_relay_next, I.st.posted, I.st.relayed[0], I.st.relayed[1], I.st.relay_waits,
-                   I.st.post_retries);
+                   rank_, next_post, next_relay_prev, next_relay_next, done_relay_prev,
+                   done_relay_next, st.posted, st.relayed[0], st.relayed[1], st.relay_waits,
+                   st.post_retries);
   static const char* names[] = {"fromPrevA", "fromPrevB", "fromNextA", "fromNextB", "opp0", "opp1", "post"};
   for (int p = 0; p < kSlots && o < (int)sizeof b; p++) {
     o += snprintf(b + o, sizeof b - o, "  slot %d:", p);
-    for (int k = 0; k <= kPost && o < (int)sizeof b; k++)
-      o += snprintf(b + o, sizeof b - o, " %s=%lu", names[k], (unsigned long)I.flag(p, k)->seq);
+    for (int k = 0; k <= kPost && o < (int)sizeof b; k++) {
+      const Flag* fp = (const Flag*)(base + L.flag(p, k));
+      o += snprintf(b + o, sizeof b - o, " %s=%lu", names[k], (unsigned long)fp->seq);
+    }
     o += snprintf(b + o, sizeof b - o, "\n");
   }
   return b;
@@ -663,13 +702,13 @@ std::string Ring::describe() const {
 
 // ---------------------------------------------------------------- proxy
 
-int Ring::Impl::poll(Link& l) {
+int IbvBackend::poll(Link& l) {
   ibv_wc wc[16];
   int n = ibv_poll_cq(l.cq, 16, wc);
   if (n < 0) die("comm: poll_cq failed");
   for (int i = 0; i < n; i++) {
     if (wc[i].status != IBV_WC_SUCCESS)
-      die("comm: rank %d work completion error %s (wr_id %lx)", rank, ibv_wc_status_str(wc[i].status),
+      die("comm: rank %d work completion error %s (wr_id %lx)", rank_, ibv_wc_status_str(wc[i].status),
           (unsigned long)wc[i].wr_id);
     uint64_t kind = wc[i].wr_id >> 56, seq = wc[i].wr_id & ((1ull << 56) - 1);
     if (kind == kWrRelayToPrev) done_relay_prev = seq;
@@ -684,7 +723,7 @@ int Ring::Impl::poll(Link& l) {
 
 // Posts a chain of work requests; signals its last one if the queue has gone 256 without a
 // completion (or the caller already asked for one).
-bool Ring::Impl::post_chain(Link& l, ibv_send_wr* wrs, int n) {
+bool IbvBackend::post_chain(Link& l, ibv_send_wr* wrs, int n) {
   for (int i = 0; i + 1 < n; i++) wrs[i].next = &wrs[i + 1];
   wrs[n - 1].next = nullptr;
   l.unsignaled += n;
@@ -779,7 +818,7 @@ struct Chain {
 // This rank's contribution to collective seq goes to both neighbours (direct_segs). Each neighbour
 // relays part A onward to the opposite rank, so A is sent first, with its own flag. Large
 // contributions send A on domain 0 and B on domain 1 at the same time; consumers wait for both.
-void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
+void IbvBackend::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
   const int p = seq % kSlots;
   const uint8_t* mine = base + L.send[p];
   const bool split = n >= opt.split_domains_from;
@@ -794,7 +833,7 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
   };
   for (Side& sd : sides) {
     Seg a, b;
-    direct_segs(op, rank, sd.to_next, n, opt.rs_slow_pct, a, b);
+    direct_segs(op, rank_, sd.to_next, n, opt.rs_slow_pct, a, b);
     // Direct mode: nobody relays. An all-exchange still sends each neighbour all of it (A and B); a
     // reduce-scatter sends a neighbour only its own quarter (B), with A's flag for the waiters.
     if (direct && op == kOpReduceScatter) a.len = 0;
@@ -846,13 +885,13 @@ void Ring::Impl::post_direct(uint64_t seq, uint32_t n, uint32_t op) {
 // opposite rank's opp buffer, at the offsets the relays would have used, then the two flags the relays
 // would have set. Small ones go as one write on opt.relay_domain, so the two NIC functions share the
 // three peers; large ones as two halves on the two domains, like the neighbours' parts.
-void Ring::Impl::post_opp(uint64_t seq, uint32_t n, uint32_t op) {
+void IbvBackend::post_opp(uint64_t seq, uint32_t n, uint32_t op) {
   const int p = seq % kSlots;
   const uint8_t* mine = base + L.send[p];
   uint32_t off = 0, len = n;
   if (op == kOpReduceScatter) {
     len = n / 4;
-    off = (rank + 2) % kRanks * len;
+    off = (rank_ + 2) % kRanks * len;
   }
   static_assert(kOpp1 == kOpp0 + 1, "the opp flags must be neighbours");
   if (n < opt.split_domains_from) {
@@ -880,9 +919,9 @@ void Ring::Impl::post_opp(uint64_t seq, uint32_t n, uint32_t op) {
 // what next sent goes to prev as its opp flag 0, what prev sent goes to next as its opp flag 1.
 // All-exchange relays travel on opt.relay_domain; reduce-scatter relays on the other domain, which
 // then carries part A plus the relay while B has the first one to itself.
-void Ring::Impl::post_relay(bool to_prev_side, uint64_t seq, uint32_t n, uint32_t op) {
+void IbvBackend::post_relay(bool to_prev_side, uint64_t seq, uint32_t n, uint32_t op) {
   const int p = seq % kSlots;
-  const Seg r = relay_seg(op, rank, to_prev_side, n, opt.rs_slow_pct);
+  const Seg r = relay_seg(op, rank_, to_prev_side, n, opt.rs_slow_pct);
   const int d = op == kOpReduceScatter ? 1 - opt.relay_domain : opt.relay_domain;
   Chain c;
   if (to_prev_side) {
@@ -911,7 +950,7 @@ void Ring::Impl::post_relay(bool to_prev_side, uint64_t seq, uint32_t n, uint32_
 // when positive (the peers posted later than this rank, or their path was slower); `early` = how long before this
 // rank's own post the last flag arrived, for the laggard ones; `gap` = the previous collective's last arrival -> this
 // doorbell (the GPU side: reduce, compute, copy in; `piped` counts posts made before the previous one had arrived).
-void Ring::Impl::stat_step() {
+void IbvBackend::stat_step() {
   static const int ks[kNumWait] = {kFromPrevA, kFromPrevB, kFromNextA, kFromNextB, kOpp0, kOpp1};
   {
     StatPend& A = sp[stat_arrival % 16];
@@ -966,7 +1005,7 @@ void Ring::Impl::stat_step() {
   }
 }
 
-void Ring::Impl::stat_print() {
+void IbvBackend::stat_print() {
   timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);
   for (int o = 0; o < 2; o++)
@@ -976,7 +1015,7 @@ void Ring::Impl::stat_print() {
       std::fprintf(stderr,
                    "comm-stats t=%ld rank=%d op=%s le=%u n=%lu bytes=%lu all_us=%.0f sent_us=%.0f lag_us=%.0f gap_us=%.0f "
                    "early_us=%.0f piped=%lu laggard=%lu g25=%lu g100=%lu g1000=%lu gmore=%lu gshort_us=%.0f\n",
-                   (long)ts.tv_sec, rank, o ? "rs" : "ax", b >= 32 ? 0xffffffffu : 1u << b, (unsigned long)B.n,
+                   (long)ts.tv_sec, rank_, o ? "rs" : "ax", b >= 32 ? 0xffffffffu : 1u << b, (unsigned long)B.n,
                    (unsigned long)B.bytes, B.all_ns / 1e3, B.sent_ns / 1e3, B.lag_ns / 1e3, B.gap_ns / 1e3, B.early_ns / 1e3,
                    (unsigned long)B.piped, (unsigned long)B.laggard, (unsigned long)B.gh[0], (unsigned long)B.gh[1],
                    (unsigned long)B.gh[2], (unsigned long)B.gh[3], B.gs_ns / 1e3);
@@ -984,7 +1023,7 @@ void Ring::Impl::stat_print() {
 }
 
 // Diagnostics: answer each GPU post by setting the six wait flags locally.
-void Ring::Impl::loopback_loop() {
+void IbvBackend::loopback_loop() {
   while (!stop.load(std::memory_order_relaxed)) {
     Flag* f = flag(next_post % kSlots, kPost);
     if (load_acquire(&f->seq) == next_post) {
@@ -1002,7 +1041,7 @@ void Ring::Impl::loopback_loop() {
 // from (with s - 1 + kSlots) must first consume s, which needs relay s: so by then this rank's NIC
 // is done with that buffer. The thread spins while there is traffic; after opt.idle_backoff_ms
 // without any, it polls every opt.idle_poll_us (checked every 1024 rounds, off the hot path).
-void Ring::Impl::proxy_loop() {
+void IbvBackend::proxy_loop() {
   const uint64_t backoff_ns = (uint64_t)opt.idle_backoff_ms * 1000000ull;
   uint64_t last_work = now_ns();
   unsigned rounds = 0;

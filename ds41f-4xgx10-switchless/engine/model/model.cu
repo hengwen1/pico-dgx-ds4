@@ -271,7 +271,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   a_comb = dalloc<float>((size_t)R * kHc * kHc);
   f_post = dalloc<float>((size_t)R * kHc);
   f_comb = dalloc<float>((size_t)R * kHc * kHc);
-  hc_chunks = dalloc<float>((size_t)attn::hc_chunks(0, kDim) * R * 25);
+  hc_chunks = dalloc<float>((size_t)attn::hc_chunks(0, kHcDim / kRanks) * R * 25);
   amix = dalloc<float>((size_t)kRanks * R * ops::kMixStride);
   ckvf = dalloc<float>((size_t)R * kHead);
   cscf = dalloc<float>((size_t)R * kHead);
@@ -404,7 +404,35 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
 
   embed = reinterpret_cast<const bf16*>(need("embed.weight", DType::BF16, {kVocab, kDim}));
   norm_w = reinterpret_cast<const bf16*>(need("norm.weight", DType::BF16, {kDim}));
-  {
+  is_exl3 = (wf.find("head.trellis") != nullptr);
+  auto need_exl3 = [&](const std::string& base, int N, int K) -> Exl3Mat {
+    const dsw::DeviceTensor& tr = wf[base + ".trellis"];
+    if (tr.dtype != DType::EXL3 || tr.ndim != 3 || tr.shape[0] != K / 16 || tr.shape[1] != N / 16 ||
+        tr.shape[2] % 16 != 0)
+      die("weights: %s.trellis bad shape/dtype (%s ndim=%d)", base.c_str(), dsw::dtype_name(tr.dtype), tr.ndim);
+    const int bpw = (int)(tr.shape[2] / 16);
+    const __half* suh = reinterpret_cast<const __half*>(need(base + ".suh", DType::F16, {K}));
+    const __half* svh = reinterpret_cast<const __half*>(need(base + ".svh", DType::F16, {N}));
+    return Exl3Mat{static_cast<const uint16_t*>(tr.data), suh, svh, N, K, bpw};
+  };
+  if (is_exl3) {
+    dsk::exl3_init();
+    ex_head = need_exl3("head", kVocabPart, kDim);
+    ex_xh = dalloc<__half>((size_t)kDecodeRows * std::max({2 * kDim, kEngramK, kOPart, kOGroups * kWoaK}));
+    ex_sh_xh = dalloc<__half>((size_t)kDecodeRows * (2 * kDim + kInterPart));
+    ex_o_mid = dalloc<bf16>((size_t)kMaxRows * kOPart);
+    ex_sh_up1 = dalloc<bf16>((size_t)kMaxRows * kInterPart);
+    ex_sh_up3 = dalloc<bf16>((size_t)kMaxRows * kInterPart);
+    ex_sh_out = dalloc<float>((size_t)kMaxRows * kDim);
+    ex_engram_x = dalloc<bf16>((size_t)kMaxRows * kEngramK);
+    ex_moe_ws = dalloc<uint8_t>(dsk::moe_exl3_workspace_bytes(kDim, kInterPart));
+    const size_t gws = std::max({dsk::moe_exl3_prefill_workspace_bytes(kMaxRows, kExperts, kDim, kInterPart),
+                                 dsk::gemm_exl3_p_workspace_bytes(kMaxRows, kVocabPart, kDim),
+                                 dsk::gemm_exl3_p_workspace_bytes(kMaxRows, kEngramN, kEngramK),
+                                 dsk::gemm_exl3_p_workspace_bytes(kMaxRows, kQ, kQLora),
+                                 dsk::gemm_exl3_p_workspace_bytes(kMaxRows, kDim, kOPart)});
+    ex_gemm_ws = dalloc<uint8_t>(gws);
+  } else {
     uint8_t* h = need("head.weight", DType::BF16, {kVocabPart, kDim});
     tile8("head.weight", h, kVocabPart, kDim * 2, Layout::L2);
     head = h;
@@ -421,47 +449,128 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       tile8(p + n + ".weight", wp, N, K, Layout::L1);
       *W = wp;
     };
-    f8("attn.wq_a", kQaPart, kDim, &w.wqa, &w.sqa);
-    f8("attn.wkv", kKvPart, kDim, &w.wkv, &w.skv);
-    f8("attn.wq_b", kQ, kQLora, &w.wqb, &w.sqb);
-    f8("attn.wo_a", kOPart, kWoaK, &w.woa, &w.soa);
-    f8("attn.wo_b", kDim, kOPart, &w.wob, &w.sob);
+    if (is_exl3) {
+      w.ex_wqa = need_exl3(p + "attn.wq_a", kQaPart, kDim);
+      w.ex_wkv = need_exl3(p + "attn.wkv", kKvPart, kDim);
+      w.ex_wqb = need_exl3(p + "attn.wq_b", kQ, kQLora);
+      {
+        const dsw::DeviceTensor& tr = wf[p + "attn.wo_a.trellis"];
+        if (tr.dtype != DType::EXL3 || tr.ndim != 4 || tr.shape[0] != kOGroups || tr.shape[1] != kWoaK / 16 ||
+            tr.shape[2] != kOGroupRows / 16 || tr.shape[3] % 16 != 0)
+          die("weights: %sattn.wo_a.trellis bad shape/dtype", p.c_str());
+        const int bpw = (int)(tr.shape[3] / 16);
+        const __half* suh = reinterpret_cast<const __half*>(need(p + "attn.wo_a.suh", DType::F16, {kOGroups, kWoaK}));
+        const __half* svh = reinterpret_cast<const __half*>(need(p + "attn.wo_a.svh", DType::F16, {kOGroups, kOGroupRows}));
+        const size_t tr_step = (size_t)(kWoaK / 16) * (kOGroupRows / 16) * (16 * bpw);
+        for (int g = 0; g < kOGroups; ++g)
+          w.ex_woa[g] = {static_cast<const uint16_t*>(tr.data) + (size_t)g * tr_step, suh + (size_t)g * kWoaK,
+                         svh + (size_t)g * kOGroupRows, kOGroupRows, kWoaK, bpw};
+      }
+      w.ex_wob = need_exl3(p + "attn.wo_b", kDim, kOPart);
+    } else {
+      f8("attn.wq_a", kQaPart, kDim, &w.wqa, &w.sqa);
+      f8("attn.wkv", kKvPart, kDim, &w.wkv, &w.skv);
+      f8("attn.wq_b", kQ, kQLora, &w.wqb, &w.sqb);
+      f8("attn.wo_a", kOPart, kWoaK, &w.woa, &w.soa);
+      f8("attn.wo_b", kDim, kOPart, &w.wob, &w.sob);
+    }
     w.q_norm = reinterpret_cast<const bf16*>(need(p + "attn.q_norm.weight", DType::BF16, {kQLora}));
     w.kv_norm = reinterpret_cast<const bf16*>(need(p + "attn.kv_norm.weight", DType::BF16, {kHead}));
     w.attn_norm = reinterpret_cast<const bf16*>(need(p + "attn_norm.weight", DType::BF16, {kDim}));
     w.ffn_norm = reinterpret_cast<const bf16*>(need(p + "ffn_norm.weight", DType::BF16, {kDim}));
     w.sink = reinterpret_cast<const float*>(need(p + "attn.attn_sink", DType::F32, {kHeads}));
     if (kv_src(L)) {
-      // version 1 holds the whole compressor on every rank; this rank projects rows [128r, +128)
       const std::string c = p + "attn.compressor.";
-      const dsw::DeviceTensor& t = wf[c + "wkv.weight"];
-      const int64_t rows = t.shape[0];
-      if (rows != kHead && rows != kCompPart) die("weights: %swkv.weight has %lld rows", c.c_str(), (long long)rows);
-      const size_t off = rows == kHead ? (size_t)kCompPart * rank * kDim : 0;
-      w.c_wkv = reinterpret_cast<const bf16*>(need(c + "wkv.weight", DType::BF16, {rows, kDim})) + off;
-      if (ratio_of(L) > 1)
-        w.c_wgate = reinterpret_cast<const bf16*>(need(c + "wgate.weight", DType::BF16, {rows, kDim})) + off;
-      w.c_norm = reinterpret_cast<const bf16*>(need(c + "norm.weight", DType::BF16, {kHead}));
-      w.c_wk = reinterpret_cast<const bf16*>(need(p + "attn.indexer.wk.weight", DType::BF16, {kIdxDim, kHead}));
-      w.c_knorm = reinterpret_cast<const bf16*>(need(p + "attn.indexer.k_norm.weight", DType::BF16, {kIdxDim}));
+      if (is_exl3) {
+        w.ex_ckv = need_exl3(c + "wkv", kCompPart, kDim);
+        if (ratio_of(L) > 1) w.ex_cgate = need_exl3(c + "wgate", kCompPart, kDim);
+        w.c_norm = reinterpret_cast<const bf16*>(need(c + "norm.weight", DType::BF16, {kHead}));
+        const Exl3Mat wk = need_exl3(p + "attn.indexer.wk", kIdxDim, kHead);
+        bf16* wk_bf = dalloc<bf16>((size_t)kIdxDim * kHead);
+        dsk::exl3_dequant_bf16(wk.trellis, wk.suh, wk.svh, kIdxDim, kHead, wk.bpw, wk_bf, st);
+        w.c_wk = wk_bf;
+        w.c_knorm = reinterpret_cast<const bf16*>(need(p + "attn.indexer.k_norm.weight", DType::BF16, {kIdxDim}));
+      } else {
+        // version 1 holds the whole compressor on every rank; this rank projects rows [kCompPart*r, +kCompPart)
+        const dsw::DeviceTensor& t = wf[c + "wkv.weight"];
+        const int64_t rows = t.shape[0];
+        if (rows != kHead && rows != kCompPart) die("weights: %swkv.weight has %lld rows", c.c_str(), (long long)rows);
+        const size_t off = rows == kHead ? (size_t)kCompPart * rank * kDim : 0;
+        w.c_wkv = reinterpret_cast<const bf16*>(need(c + "wkv.weight", DType::BF16, {rows, kDim})) + off;
+        if (ratio_of(L) > 1)
+          w.c_wgate = reinterpret_cast<const bf16*>(need(c + "wgate.weight", DType::BF16, {rows, kDim})) + off;
+        w.c_norm = reinterpret_cast<const bf16*>(need(c + "norm.weight", DType::BF16, {kHead}));
+        w.c_wk = reinterpret_cast<const bf16*>(need(p + "attn.indexer.wk.weight", DType::BF16, {kIdxDim, kHead}));
+        w.c_knorm = reinterpret_cast<const bf16*>(need(p + "attn.indexer.k_norm.weight", DType::BF16, {kIdxDim}));
+      }
     }
     if (idx_src(L)) {
-      f8("attn.indexer.wq_b", kIdxQ, kQLora, &w.ix_wqb, &w.ix_sqb);
-      w.ix_wproj = reinterpret_cast<const bf16*>(need(p + "attn.indexer.weights_proj.weight", DType::BF16, {kIdxHeads, kDim}));
+      if (is_exl3) {
+        w.ex_ix_wqb = need_exl3(p + "attn.indexer.wq_b", kIdxQ, kQLora);
+        const dsw::DeviceTensor& wp = wf[p + "attn.indexer.weights_proj.weight"];
+        if (wp.dtype == DType::F16) {
+          const __half* wpf16 =
+              reinterpret_cast<const __half*>(need(p + "attn.indexer.weights_proj.weight", DType::F16, {kIdxHeads, kDim}));
+          bf16* wpbf = dalloc<bf16>((size_t)kIdxHeads * kDim);
+          dsk::f16_to_bf16(wpf16, wpbf, (size_t)kIdxHeads * kDim, st);
+          w.ix_wproj = wpbf;
+        } else {
+          w.ix_wproj =
+              reinterpret_cast<const bf16*>(need(p + "attn.indexer.weights_proj.weight", DType::BF16, {kIdxHeads, kDim}));
+        }
+      } else {
+        f8("attn.indexer.wq_b", kIdxQ, kQLora, &w.ix_wqb, &w.ix_sqb);
+        w.ix_wproj =
+            reinterpret_cast<const bf16*>(need(p + "attn.indexer.weights_proj.weight", DType::BF16, {kIdxHeads, kDim}));
+      }
     }
     {
-      // replicated: all 384 router logits on every rank cost 2.9 MB more reads per layer than this
-      // rank's 96 rows, less than their all-gather on the critical path (the tiles of 8 rows concatenate)
-      uint8_t* g = need(p + "ffn.gate.weight", DType::BF16, {kGatePart, kDim});
-      tile8(p + "ffn.gate.weight", g, kGatePart, kDim * 2, Layout::L2);
+      // replicated: all 384 router logits on every rank (the tiles of 8 rows concatenate)
+      const size_t part_bytes = (size_t)kGatePart * kDim * 2;
       w.gate = dalloc<uint8_t>((size_t)kExperts * kDim * 2);
-      comm::allgather(ch, g, w.gate, (size_t)kGatePart * kDim * 2, st);
+      if (wf[p + "ffn.gate.weight"].dtype == DType::F16) {
+        const __half* gf16 = reinterpret_cast<const __half*>(need(p + "ffn.gate.weight", DType::F16, {kGatePart, kDim}));
+        grow(part_bytes * 2);
+        bf16* gbf = reinterpret_cast<bf16*>(scratch);
+        uint8_t* gtiled = scratch + part_bytes;
+        dsk::f16_to_bf16(gf16, gbf, (size_t)kGatePart * kDim, st);
+        dsk::tile_fp8(reinterpret_cast<const uint8_t*>(gbf), gtiled, kGatePart, kDim * 2, st);
+        comm::allgather(ch, gtiled, w.gate, part_bytes, st);
+      } else {
+        uint8_t* g = need(p + "ffn.gate.weight", DType::BF16, {kGatePart, kDim});
+        tile8(p + "ffn.gate.weight", g, kGatePart, kDim * 2, Layout::L2);
+        comm::allgather(ch, g, w.gate, part_bytes, st);
+      }
       w.gate_bias = reinterpret_cast<const float*>(need(p + "ffn.gate.bias", DType::F32, {kExperts}));
       if (const dsw::DeviceTensor* vl = wf.find(p + "ffn.gate.bias_vl"))  // vision (prefill of image spans only)
         if (vl->dtype == DType::F32 && vl->ndim == 1 && vl->shape[0] == kExperts)
           w.gate_bias_vl = reinterpret_cast<const float*>(vl->data);
     }
-    {
+    if (is_exl3) {
+      const std::string e = p + "ffn.experts.";
+      const dsw::DeviceTensor& t1 = wf[e + "w1.trellis"];
+      const dsw::DeviceTensor& t3 = wf[e + "w3.trellis"];
+      const dsw::DeviceTensor& t2 = wf[e + "w2.trellis"];
+      if (t1.dtype != DType::EXL3 || t1.ndim != 4 || t1.shape[0] != kExperts || t1.shape[1] != kDim / 16 ||
+          t1.shape[2] != kInterPart / 16 || t1.shape[3] % 16 != 0 || t3.dtype != DType::EXL3 || t3.ndim != 4 ||
+          t3.shape[0] != t1.shape[0] || t3.shape[1] != t1.shape[1] || t3.shape[2] != t1.shape[2] ||
+          t3.shape[3] != t1.shape[3] || t2.dtype != DType::EXL3 || t2.ndim != 4 || t2.shape[0] != kExperts ||
+          t2.shape[1] != kInterPart / 16 || t2.shape[2] != kDim / 16 || t2.shape[3] != t1.shape[3])
+        die("weights: %s EXL3 routed experts bad shape/bpw", e.c_str());
+      w.ex_moe_bpw = (int)(t1.shape[3] / 16);
+      w.ex_moe.w1 = static_cast<const uint16_t*>(t1.data);
+      w.ex_moe.w3 = static_cast<const uint16_t*>(t3.data);
+      w.ex_moe.w2 = static_cast<const uint16_t*>(t2.data);
+      w.ex_moe.suh1 = reinterpret_cast<const __half*>(need(e + "w1.suh", DType::F16, {kExperts, kDim}));
+      w.ex_moe.svh1 = reinterpret_cast<const __half*>(need(e + "w1.svh", DType::F16, {kExperts, kInterPart}));
+      w.ex_moe.suh3 = reinterpret_cast<const __half*>(need(e + "w3.suh", DType::F16, {kExperts, kDim}));
+      w.ex_moe.svh3 = reinterpret_cast<const __half*>(need(e + "w3.svh", DType::F16, {kExperts, kInterPart}));
+      w.ex_moe.suh2 = reinterpret_cast<const __half*>(need(e + "w2.suh", DType::F16, {kExperts, kInterPart}));
+      w.ex_moe.svh2 = reinterpret_cast<const __half*>(need(e + "w2.svh", DType::F16, {kExperts, kDim}));
+      w.ex_sh1 = need_exl3(p + "ffn.shared_experts.w1", kInterPart, kDim);
+      w.ex_sh3 = need_exl3(p + "ffn.shared_experts.w3", kInterPart, kDim);
+      w.ex_sh2 = need_exl3(p + "ffn.shared_experts.w2", kDim, kInterPart);
+    } else {
       dsk::MoeWeights& m = w.moe;
       const std::string e = p + "ffn.experts.";
       uint8_t* w1 = need(e + "w1.weight", DType::E2M1X2, {kExperts, kInterPart, kDim / 2});
@@ -491,14 +600,15 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       f8("ffn.shared_experts.w3", kInterPart, kDim, &m.sh_w3, &m.sh_s3);
       f8("ffn.shared_experts.w2", kDim, kInterPart, &m.sh_w2, &m.sh_s2);
     }
-    // mHC: version 1 splits hc_fn by rows (6 of 24), version 2 by columns (rank r: [5120r, +5120));
+    // mHC: version 1 splits hc_fn by rows (kMix / kRanks), version 2 by columns (rank r: [hc_part*r, +hc_part));
     // either way every rank gets the whole projection.
+    const int hc_part = kHcDim / kRanks;
     for (int h = 0; h < 2; ++h) {
       const std::string n = p + (h ? "hc_ffn_" : "hc_attn_");
       const dsw::DeviceTensor& t = wf[n + "fn"];
       const bool by_rows = t.shape[0] == kMix / kRanks;
       const float* local = reinterpret_cast<const float*>(
-          need(n + "fn", DType::F32, {by_rows ? kMix / kRanks : kMix, by_rows ? kHcDim : kDim}));
+          need(n + "fn", DType::F32, {by_rows ? kMix / kRanks : kMix, by_rows ? kHcDim : hc_part}));
       w.hc_fn[h] = dalloc<float>((size_t)kMix * kHcDim);
       const size_t bytes = (size_t)kMix * kHcDim * 4 / kRanks;
       if (by_rows) {
@@ -507,21 +617,32 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
         if (!hc_local) hc_local = dalloc<float>((size_t)kMix * kHcDim);
         comm::allgather(ch, local, hc_local, bytes, st);
         for (int r = 0; r < kRanks; ++r)
-          CUDA_CHECK(cudaMemcpy2DAsync(w.hc_fn[h] + (size_t)kDim * r, (size_t)kHcDim * 4, hc_local + (size_t)kMix * kDim * r,
-                                       (size_t)kDim * 4, (size_t)kDim * 4, kMix, cudaMemcpyDeviceToDevice, st));
+          CUDA_CHECK(cudaMemcpy2DAsync(w.hc_fn[h] + (size_t)hc_part * r, (size_t)kHcDim * 4,
+                                       hc_local + (size_t)kMix * hc_part * r, (size_t)hc_part * 4, (size_t)hc_part * 4,
+                                       kMix, cudaMemcpyDeviceToDevice, st));
       }
       w.hc_base[h] = reinterpret_cast<const float*>(need(n + "base", DType::F32, {kMix}));
       w.hc_scale[h] = reinterpret_cast<const float*>(need(n + "scale", DType::F32, {3}));
     }
     if (engram_layer(L)) {
-      uint8_t* ew = need(p + "engram.wkv.weight", DType::F8_E4M3, {kEngramN, kEngramK});
-      w.e_skv = need(p + "engram.wkv.scale", DType::F8_E8M0, {kEngramN / 32, kEngramK / 32});
-      tile8(p + "engram.wkv.weight", ew, kEngramN, kEngramK, Layout::L1);
-      w.e_wkv = ew;
-      const bf16* qw = reinterpret_cast<const bf16*>(need(p + "engram.q_weight", DType::BF16, {kHc, kDim}));
-      const bf16* kw = reinterpret_cast<const bf16*>(need(p + "engram.k_weight", DType::BF16, {kHc, kDim}));
+      if (is_exl3) {
+        w.ex_ewkv = need_exl3(p + "engram.wkv", kEngramN, kEngramK);
+      } else {
+        uint8_t* ew = need(p + "engram.wkv.weight", DType::F8_E4M3, {kEngramN, kEngramK});
+        w.e_skv = need(p + "engram.wkv.scale", DType::F8_E8M0, {kEngramN / 32, kEngramK / 32});
+        tile8(p + "engram.wkv.weight", ew, kEngramN, kEngramK, Layout::L1);
+        w.e_wkv = ew;
+      }
       w.e_w = dalloc<float>((size_t)kHc * kDim);
-      ops::mul_bf16(qw, kw, w.e_w, kHc * kDim, st);
+      if (wf[p + "engram.q_weight"].dtype == DType::F32) {
+        const float* qw = reinterpret_cast<const float*>(need(p + "engram.q_weight", DType::F32, {kHc, kDim}));
+        const float* kw = reinterpret_cast<const float*>(need(p + "engram.k_weight", DType::F32, {kHc, kDim}));
+        dsk::mul_f32(qw, kw, w.e_w, (size_t)kHc * kDim, st);
+      } else {
+        const bf16* qw = reinterpret_cast<const bf16*>(need(p + "engram.q_weight", DType::BF16, {kHc, kDim}));
+        const bf16* kw = reinterpret_cast<const bf16*>(need(p + "engram.k_weight", DType::BF16, {kHc, kDim}));
+        ops::mul_bf16(qw, kw, w.e_w, kHc * kDim, st);
+      }
     }
   }
   sync();
@@ -529,7 +650,9 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   scratch = nullptr;
   scratch_bytes = 0;
   if (hc_local) CUDA_CHECK(cudaFree(hc_local));
-  if (opt.n_layers > opt.first_layer)
+  if (is_exl3) {
+    if (rank == 0) std::printf("model: EXL3 TP=%d weights bound (%d layers, head %d bpw)\n", kRanks, opt.n_layers - opt.first_layer, ex_head.bpw);
+  } else if (opt.n_layers > opt.first_layer)
     std::printf("moe: the experts' scale codes, %.1f MiB: %.2f %% of their 32-scale groups coded\n", code_bytes / 1048576.0,
                 100 * code_share / (opt.n_layers - opt.first_layer));
   bound = true;
@@ -541,6 +664,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
 // not touched). No step graph may hold the raw head's GEMV yet.
 size_t Model::Impl::code_head(int* raw_tiles) {
   if (!bound || head_coded) die("model: code_head before bind, or twice");
+  if (is_exl3) return 0;
   if (!graphs.empty()) die("model: code_head after a step was captured");
   sync();
   size_t bytes = 0;
@@ -649,6 +773,15 @@ void Model::Impl::engram_apply(int L, int R) {
   ops::wait_seq(&e_done[e], &in_d->e_wait[e], st);
   comm::allgather(ch, e_send[e], e_gath, engram_seg(R), st);
   ops::engram_pack(e_gath, e_off[e], R, e_xq, e_xs, st);
+  if (is_exl3) {
+    dsk::fp8_to_bf16(e_xq, e_xs, R, kEngramK, ex_engram_x, st);
+    if (R > kDecodeRows)
+      dsk::gemm_exl3_p(ex_engram_x, R, w.ex_ewkv.trellis, w.ex_ewkv.suh, w.ex_ewkv.svh, kEngramN, kEngramK,
+                       w.ex_ewkv.bpw, nullptr, e_kv, ex_gemm_ws, st);
+    else
+      dsk::gemv_exl3(ex_engram_x, R, w.ex_ewkv.trellis, w.ex_ewkv.suh, w.ex_ewkv.svh, kEngramN, kEngramK,
+                     w.ex_ewkv.bpw, nullptr, e_kv, ex_xh, st);
+  } else {
   const int eg = R > kDecodeRows ? ((wide_exact() & 16) ? kDecodeRows : 0) : R > dsk::kLowRows && (r16_exact() & 16) ? dsk::kLowRows : 0;
   if (eg && R > kDecodeRows && (wide_exact() & 64)) {  // exact wide: the decode GEMV's sums, one read of the weights
     const dsk::Fp8Seg es{w.e_wkv, w.e_skv, e_kv, kEngramN};
@@ -662,6 +795,7 @@ void Model::Impl::engram_apply(int L, int R) {
     dsk::gemm_fp8_p(e_xq, e_xs, R, &es, 1, kEngramK, st);
   } else {
     dsk::gemv_fp8(e_xq, e_xs, R, w.e_wkv, w.e_skv, kEngramN, kEngramK, e_kv, c8k, st);
+  }
   }
   ops::engram_partial(x, e_kv, w.e_w, rank, R, e_part, st);
   comm::allgather(ch, e_part, e_pgath, (size_t)R * kEngramPartBytes, st);
@@ -706,7 +840,8 @@ void Model::Impl::indexer(int L, int R, int ctx) {
 // has no collective before its all-reduce).
 void Model::Impl::project(const bf16* stream, int L, int h, int R) {
   fork(sa);
-  attn::hc_project(U(stream), R, lw[L].hc_fn[h], kDim * rank, kDim * (rank + 1), hc_chunks, false, sa);
+  const int hc_part = kHcDim / kRanks;
+  attn::hc_project(U(stream), R, lw[L].hc_fn[h], hc_part * rank, hc_part * (rank + 1), hc_chunks, false, sa);
 }
 
 // On entry yraw holds hc_pre(x, pre_mix) before attn_norm (the previous FFN's allreduce_hc made it).
@@ -726,7 +861,20 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const bool wide = R > kDecodeRows;  // wide64 (docs/wide64.md): the prefill GEMMs
   const int wx = wide ? wide_exact() : 0;
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;
-  if (lx & 1) {  // exact: the fused kernels of a step of at most 8 rows, in two groups
+  if (is_exl3) {
+    dsk::rmsnorm(yraw, w.attn_norm, R, kDim, kNormEps, y, nullptr, nullptr, st);
+    if (wide) {
+      dsk::gemm_exl3_p(y, R, w.ex_wqa.trellis, w.ex_wqa.suh, w.ex_wqa.svh, kQaPart, kDim, w.ex_wqa.bpw, nullptr, pqa,
+                       ex_gemm_ws, st);
+      dsk::gemm_exl3_p(y, R, w.ex_wkv.trellis, w.ex_wkv.suh, w.ex_wkv.svh, kKvPart, kDim, w.ex_wkv.bpw, nullptr, pkv,
+                       ex_gemm_ws, st);
+    } else {
+      dsk::gemv_exl3(y, R, w.ex_wqa.trellis, w.ex_wqa.suh, w.ex_wqa.svh, kQaPart, kDim, w.ex_wqa.bpw, nullptr, pqa,
+                     ex_xh, st);
+      dsk::gemv_exl3(y, R, w.ex_wkv.trellis, w.ex_wkv.suh, w.ex_wkv.svh, kKvPart, kDim, w.ex_wkv.bpw, nullptr, pkv,
+                     ex_xh, st);
+    }
+  } else if (lx & 1) {  // exact: the fused kernels of a step of at most 8 rows, in two groups
     for (int r0 = 0; r0 < R; r0 += dsk::kLowRows) {
       const dsk::Fp8Seg g[2] = {{w.wqa, w.sqa, pqa + (size_t)r0 * kQaPart, kQaPart}, {w.wkv, w.skv, pkv + (size_t)r0 * kKvPart, kKvPart}};
       dsk::gemv_fp8_norm(yraw + (size_t)r0 * kDim, w.attn_norm, kNormEps, std::min<int>(dsk::kLowRows, R - r0), g, 2, kDim, c8k, st,
@@ -751,11 +899,31 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::gemv_fp8_norm(yraw, w.attn_norm, kNormEps, R, seg, 2, kDim, c8k, st, y);
   }
   if (dumps) dump(sink, L, "attn_in", pos0, R, y, kDim * 2);
-  if (ncomp) {  // this rank's 128 rows of the compressor's wkv (and wgate)
-    const attn::CompressorWeights cw{ratio_of(L), U(w.c_wkv), U(w.c_wgate), nullptr, nullptr, nullptr};
-    for (int r0 = 0; r0 < R; r0 += kDecodeRows)  // attn's rows per call (wide64: groups)
-      attn::compressor_project_rows(U(y) + (size_t)r0 * kDim, cw, 0, kCompPart, pck + (size_t)r0 * kCompPart,
-                                    pcs + (size_t)r0 * kCompPart, std::min(kDecodeRows, R - r0), true, st);
+  if (ncomp) {  // this rank's kCompPart rows of the compressor's wkv (and wgate)
+    if (is_exl3) {
+      if (wide) {
+        dsk::gemm_exl3_p(y, R, w.ex_ckv.trellis, w.ex_ckv.suh, w.ex_ckv.svh, kCompPart, kDim, w.ex_ckv.bpw, pck,
+                         nullptr, ex_gemm_ws, st);
+        if (ncomp > 1)
+          dsk::gemm_exl3_p(y, R, w.ex_cgate.trellis, w.ex_cgate.suh, w.ex_cgate.svh, kCompPart, kDim, w.ex_cgate.bpw,
+                           pcs, nullptr, ex_gemm_ws, st);
+        else
+          ops::round_bf16(pck, (size_t)R * kCompPart, st);
+      } else {
+        dsk::gemv_exl3(y, R, w.ex_ckv.trellis, w.ex_ckv.suh, w.ex_ckv.svh, kCompPart, kDim, w.ex_ckv.bpw, pck, nullptr,
+                       ex_xh, st);
+        if (ncomp > 1)
+          dsk::gemv_exl3(y, R, w.ex_cgate.trellis, w.ex_cgate.suh, w.ex_cgate.svh, kCompPart, kDim, w.ex_cgate.bpw, pcs,
+                         nullptr, ex_xh, st);
+        else
+          ops::round_bf16(pck, (size_t)R * kCompPart, st);
+      }
+    } else {
+      const attn::CompressorWeights cw{ratio_of(L), U(w.c_wkv), U(w.c_wgate), nullptr, nullptr, nullptr};
+      for (int r0 = 0; r0 < R; r0 += kDecodeRows)  // attn's rows per call (wide64: groups)
+        attn::compressor_project_rows(U(y) + (size_t)r0 * kDim, cw, 0, kCompPart, pck + (size_t)r0 * kCompPart,
+                                      pcs + (size_t)r0 * kCompPart, std::min(kDecodeRows, R - r0), true, st);
+    }
   }
   if (idx_src(L)) {  // the indexer's head weights need only y
     fork(sb);
@@ -763,7 +931,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   l2pf(2, L, R);
   join(sa);  // the mix partials
-  ops::allgather_attn_mix(ch, pack, R, ncomp, hc_chunks, attn::hc_chunks(0, kDim), qa, kvx, ckvf, cscf, amix, st);
+  ops::allgather_attn_mix(ch, pack, R, ncomp, hc_chunks, attn::hc_chunks(0, kHcDim / kRanks), qa, kvx, ckvf, cscf, amix,
+                          st);
   fork(sa);
   ops::mix_ranks(amix, R, w.hc_scale[0], w.hc_base[0], a_pre, a_post, a_comb, sa);
   // window KV and compressed KV on the side; q_norm + wq_b (+ the indexer's wq_b) in one launch
@@ -789,7 +958,22 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     if (mh_on && ncomp == 2 && R > kDecodeRows) spec_copy_save(k, R, sb);  // copy drafts (spec.h): for the carries
   }
   const dsk::Fp8Seg qseg[2] = {{w.wqb, w.sqb, q, kQ}, {w.ix_wqb, w.ix_sqb, iqpre, kIdxQ}};
-  if (lx & 1) {
+  if (is_exl3) {
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, nullptr, nullptr, st);
+    if (wide) {
+      dsk::gemm_exl3_p(o, R, w.ex_wqb.trellis, w.ex_wqb.suh, w.ex_wqb.svh, kQ, kQLora, w.ex_wqb.bpw, nullptr, q,
+                       ex_gemm_ws, st);
+      if (idx_src(L))
+        dsk::gemm_exl3_p(o, R, w.ex_ix_wqb.trellis, w.ex_ix_wqb.suh, w.ex_ix_wqb.svh, kIdxQ, kQLora, w.ex_ix_wqb.bpw,
+                         nullptr, iqpre, ex_gemm_ws, st);
+    } else {
+      dsk::gemv_exl3(o, R, w.ex_wqb.trellis, w.ex_wqb.suh, w.ex_wqb.svh, kQ, kQLora, w.ex_wqb.bpw, nullptr, q, ex_xh,
+                     st);
+      if (idx_src(L))
+        dsk::gemv_exl3(o, R, w.ex_ix_wqb.trellis, w.ex_ix_wqb.suh, w.ex_ix_wqb.svh, kIdxQ, kQLora, w.ex_ix_wqb.bpw,
+                       nullptr, iqpre, ex_xh, st);
+    }
+  } else if (lx & 1) {
     for (int r0 = 0; r0 < R; r0 += dsk::kLowRows) {
       const dsk::Fp8Seg g[2] = {{w.wqb, w.sqb, q + (size_t)r0 * kQ, kQ}, {w.ix_wqb, w.ix_sqb, iqpre + (size_t)r0 * kIdxQ, kIdxQ}};
       dsk::gemv_fp8_norm(qa + (size_t)r0 * kQLora, w.q_norm, kNormEps, std::min<int>(dsk::kLowRows, R - r0), g, idx_src(L) ? 2 : 1,
@@ -829,7 +1013,37 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
                     attn::AttnScratch{po, pml, kMaxSplits}, st, true);
   // output projections; wo_b is row-parallel: partial sums, all-reduced in fp32 in rank order, then
   // hc_post into mid and the FFN's collapse (by attn_pre) in the same kernel
-  if ((wx & 66) == 66) {  // exact wide: wo_a and wo_b with the 16-row kernels' sums, one read of the weights
+  if (is_exl3) {
+    if (wide) {
+      for (int g = 0; g < kOGroups; ++g) {
+        const Exl3Mat& wa = w.ex_woa[g];
+        dsk::gemm_exl3_p(o + (size_t)g * kWoaK, R, wa.trellis, wa.suh, wa.svh, kOGroupRows, kWoaK, wa.bpw, nullptr,
+                         ex_o_mid + (size_t)g * kOGroupRows, ex_gemm_ws, st, kQ, kOPart);
+      }
+      dsk::gemm_exl3_p(ex_o_mid, R, w.ex_wob.trellis, w.ex_wob.suh, w.ex_wob.svh, kDim, kOPart, w.ex_wob.bpw, nullptr,
+                       part, ex_gemm_ws, st);
+    } else {
+      bool same_bpw = true;
+      for (int g = 1; g < kOGroups; ++g)
+        if (w.ex_woa[g].bpw != w.ex_woa[0].bpw) same_bpw = false;
+      if (same_bpw && kOGroups <= 4) {
+        dsk::Exl3GemvGroup grp[4]{};
+        for (int g = 0; g < kOGroups; ++g) {
+          const Exl3Mat& wa = w.ex_woa[g];
+          grp[g] = {o + (size_t)g * kWoaK, wa.trellis, wa.suh, wa.svh, nullptr, ex_o_mid + (size_t)g * kOGroupRows};
+        }
+        dsk::gemv_exl3_grouped(grp, kOGroups, R, kOGroupRows, kWoaK, w.ex_woa[0].bpw, ex_xh, st, kQ, kOPart);
+      } else {
+        for (int g = 0; g < kOGroups; ++g) {
+          const Exl3Mat& wa = w.ex_woa[g];
+          dsk::gemv_exl3(o + (size_t)g * kWoaK, R, wa.trellis, wa.suh, wa.svh, kOGroupRows, kWoaK, wa.bpw, nullptr,
+                         ex_o_mid + (size_t)g * kOGroupRows, ex_xh, st, kQ, kOPart);
+        }
+      }
+      dsk::gemv_exl3(ex_o_mid, R, w.ex_wob.trellis, w.ex_wob.suh, w.ex_wob.svh, kDim, kOPart, w.ex_wob.bpw, nullptr,
+                     part, ex_xh, st);
+    }
+  } else if ((wx & 66) == 66) {  // exact wide: wo_a and wo_b with the 16-row kernels' sums, one read of the weights
     dsk::gemv_woa_rows(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, st, oq, os);
     const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
     dsk::GemvCfg cb = c8;
@@ -881,19 +1095,33 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
 void Model::Impl::l2pf(int win, int L, int R) {
   if (!sc || L >= opt.n_layers) return;
   const LayerW& w = lw[L];
-  auto s8 = [](int N, int K) { return (size_t)((N + 31) / 32) * (K / 32); };  // an f8 tensor's scales
-  const size_t ix = idx_src(L) ? (size_t)kIdxQ * kQLora : 0;
-  const dsk::L2pfTarget t[dsk::kL2pfTargets] = {
-      {{w.wqa, w.sqa, w.wkv, w.skv},
-       {(size_t)kQaPart * kDim, s8(kQaPart, kDim), (size_t)kKvPart * kDim, s8(kKvPart, kDim)}},
-      {{w.wqb, w.sqb, w.ix_wqb, w.ix_sqb}, {(size_t)kQ * kQLora, s8(kQ, kQLora), ix, ix ? s8(kIdxQ, kQLora) : 0}},
-      {{w.woa, w.soa}, {(size_t)kOPart * kWoaK, s8(kOPart, kWoaK)}},
-      {{w.wob, w.sob}, {(size_t)kDim * kOPart, s8(kDim, kOPart)}},
-      {{w.gate}, {(size_t)kExperts * kDim * 2}},
-      // the shared expert (FP8, this rank's 576 intermediate columns); only a DSGB10_L2PF plan uses them
-      {{w.moe.sh_w1, w.moe.sh_s1, w.moe.sh_w3, w.moe.sh_s3},
-       {(size_t)kInterPart * kDim, s8(kInterPart, kDim), (size_t)kInterPart * kDim, s8(kInterPart, kDim)}},
-      {{w.moe.sh_w2, w.moe.sh_s2}, {(size_t)kDim * kInterPart, s8(kDim, kInterPart)}}};
+  dsk::L2pfTarget t[dsk::kL2pfTargets]{};
+  if (is_exl3) {
+    auto tb = [](int N, int K, int bpw) -> size_t { return (size_t)K * N * bpw / 8; };
+    t[dsk::kL2pfWqa] = {{w.ex_wqa.trellis, w.ex_wkv.trellis},
+                        {tb(kQaPart, kDim, w.ex_wqa.bpw), tb(kKvPart, kDim, w.ex_wkv.bpw)}};
+    t[dsk::kL2pfWqb] = {{w.ex_wqb.trellis, idx_src(L) ? w.ex_ix_wqb.trellis : nullptr},
+                        {tb(kQ, kQLora, w.ex_wqb.bpw), idx_src(L) ? tb(kIdxQ, kQLora, w.ex_ix_wqb.bpw) : 0}};
+    for (int g = 0; g < kOGroups && g < 4; ++g)
+      t[dsk::kL2pfWoa].p[g] = w.ex_woa[g].trellis, t[dsk::kL2pfWoa].n[g] = tb(kOGroupRows, kWoaK, w.ex_woa[g].bpw);
+    t[dsk::kL2pfWob] = {{w.ex_wob.trellis}, {tb(kDim, kOPart, w.ex_wob.bpw)}};
+    t[dsk::kL2pfGate] = {{w.gate}, {(size_t)kExperts * kDim * 2}};
+    t[dsk::kL2pfSh13] = {{w.ex_sh1.trellis, w.ex_sh3.trellis},
+                         {tb(kInterPart, kDim, w.ex_sh1.bpw), tb(kInterPart, kDim, w.ex_sh3.bpw)}};
+    t[dsk::kL2pfSh2] = {{w.ex_sh2.trellis}, {tb(kDim, kInterPart, w.ex_sh2.bpw)}};
+  } else {
+    auto s8 = [](int N, int K) { return (size_t)((N + 31) / 32) * (K / 32); };  // an f8 tensor's scales
+    const size_t ix = idx_src(L) ? (size_t)kIdxQ * kQLora : 0;
+    t[dsk::kL2pfWqa] = {{w.wqa, w.sqa, w.wkv, w.skv},
+                        {(size_t)kQaPart * kDim, s8(kQaPart, kDim), (size_t)kKvPart * kDim, s8(kKvPart, kDim)}};
+    t[dsk::kL2pfWqb] = {{w.wqb, w.sqb, w.ix_wqb, w.ix_sqb}, {(size_t)kQ * kQLora, s8(kQ, kQLora), ix, ix ? s8(kIdxQ, kQLora) : 0}};
+    t[dsk::kL2pfWoa] = {{w.woa, w.soa}, {(size_t)kOPart * kWoaK, s8(kOPart, kWoaK)}};
+    t[dsk::kL2pfWob] = {{w.wob, w.sob}, {(size_t)kDim * kOPart, s8(kDim, kOPart)}};
+    t[dsk::kL2pfGate] = {{w.gate}, {(size_t)kExperts * kDim * 2}};
+    t[dsk::kL2pfSh13] = {{w.moe.sh_w1, w.moe.sh_s1, w.moe.sh_w3, w.moe.sh_s3},
+                         {(size_t)kInterPart * kDim, s8(kInterPart, kDim), (size_t)kInterPart * kDim, s8(kInterPart, kDim)}};
+    t[dsk::kL2pfSh2] = {{w.moe.sh_w2, w.moe.sh_s2}, {(size_t)kDim * kInterPart, s8(kDim, kInterPart)}};
+  }
   fork(sc);
   const bool coll = win != 3;  // the attention's window has no collective to stop it
   dsk::l2pf_window(t, L, win, R, coll ? ch.ready : nullptr, coll ? ch.seq : nullptr, l2s, sc);
@@ -906,15 +1134,44 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const LayerW& w = lw[L];
   float* next_pm = pm[(L + 1) & 1];
   project(mid, L, 1, R);
-  ops::mix_allreduce(ch, hc_chunks, attn::hc_chunks(0, kDim), R, w.hc_scale[1], w.hc_base[1], next_pm, f_post, f_comb,
-                     sa);
+  ops::mix_allreduce(ch, hc_chunks, attn::hc_chunks(0, kHcDim / kRanks), R, w.hc_scale[1], w.hc_base[1], next_pm,
+                     f_post, f_comb, sa);
   if (dumps) {
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, nullptr, nullptr, st);
     dump(sink, L, "ffn_in", pos0, R, y, kDim * 2);
   }
+  const bool wide = R > kDecodeRows;
+  if (is_exl3) {
+    dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, nullptr, nullptr, st);
+    if (!wide) {
+      // Overlap fused Split-K shared expert on side stream sb with router gate + topk + routed MoE on st!
+      fork(sb);
+      dsk::gemv_exl3_shared_ffn(y, R, w.ex_sh1.trellis, w.ex_sh1.suh, w.ex_sh1.svh, w.ex_sh1.bpw,
+                                w.ex_sh3.trellis, w.ex_sh3.suh, w.ex_sh3.svh, w.ex_sh3.bpw,
+                                w.ex_sh2.trellis, w.ex_sh2.suh, w.ex_sh2.svh, w.ex_sh2.bpw,
+                                kDim, kInterPart, ex_sh_xh, ex_sh_out, sb, /*add_to_y=*/false);
+    }
+    if (wide) dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
+    else dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
+    if (route_shift) route_rotate<<<R, 128, 0, st>>>(gl, route_shift, route_group);
+    dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
+    if (wide) {
+      dsk::moe_exl3_prefill(y, R, ridx, rwts, kExperts, w.ex_moe, kDim, kInterPart, w.ex_moe_bpw, ex_gemm_ws, ymoe, st);
+      dsk::gemm_exl3_p(y, R, w.ex_sh1.trellis, w.ex_sh1.suh, w.ex_sh1.svh, kInterPart, kDim, w.ex_sh1.bpw, nullptr,
+                       ex_sh_up1, ex_gemm_ws, st);
+      dsk::gemm_exl3_p(y, R, w.ex_sh3.trellis, w.ex_sh3.suh, w.ex_sh3.svh, kInterPart, kDim, w.ex_sh3.bpw, nullptr,
+                       ex_sh_up3, ex_gemm_ws, st);
+      dsk::swiglu_bf16(ex_sh_up1, ex_sh_up3, ex_sh_up1, (size_t)R * kInterPart, st);
+      dsk::gemm_exl3_p(ex_sh_up1, R, w.ex_sh2.trellis, w.ex_sh2.suh, w.ex_sh2.svh, kDim, kInterPart, w.ex_sh2.bpw,
+                       ex_sh_out, nullptr, ex_gemm_ws, st);
+    } else {
+      dsk::moe_exl3(y, R, ridx, rwts, w.ex_moe, kDim, kInterPart, w.ex_moe_bpw, ex_moe_ws, ymoe, st);
+      join(sb);
+    }
+    dsk::add_f32_inplace(ymoe, ex_sh_out, (size_t)R * kDim, st);
+  } else {
   // ffn_norm + the router's 384 logits in one launch (CTA 0 also quantises the normed input for the
   // experts); the MoE runs the top-6 selection itself
-  const bool wide = R > kDecodeRows;
   const int wx = wide ? wide_exact() : 0;
   const int* osess = oea_solo() ? nullptr : in_d->sess;  // exact: no re-routing of one session's rows
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;
@@ -1005,6 +1262,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     mc.down = R == 1 ? 2 : 4;
     dsk::moe_routed(yq, ys, R, gl, w.gate_bias, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess,
                     &in_d->rows);
+  }
   }
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
@@ -1461,7 +1719,15 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   // wide64: DSGB10_HEADG (default on; 0: off) runs a wide step's head in one read of the weights (the coded-head
   // GEMM, dsk::gemv_bf16_norm_rows: the same bits as the 16-row groups below)
   static const bool headg = !getenv("DSGB10_HEADG") || atoi(getenv("DSGB10_HEADG")) != 0;
-  if (cert_cap) cert_head(R);  // stack4: a certified body of the one-session spec graph
+  if (is_exl3) {
+    dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st);
+    if (R > kDecodeRows)
+      dsk::gemm_exl3_p(hfin, R, ex_head.trellis, ex_head.suh, ex_head.svh, kVocabPart, kDim, ex_head.bpw, logits,
+                       nullptr, ex_gemm_ws, st);
+    else
+      dsk::gemv_exl3(hfin, R, ex_head.trellis, ex_head.suh, ex_head.svh, kVocabPart, kDim, ex_head.bpw, logits,
+                     nullptr, ex_xh, st);
+  } else if (cert_cap) cert_head(R);  // stack4: a certified body of the one-session spec graph
   else if (R > kDecodeRows && headg) {
     static const bool headpre = getenv("DSGB10_HEADG") && atoi(getenv("DSGB10_HEADG")) >= 2;
     // hfin [rows][kDim] is otherwise only the dumps' final_hidden

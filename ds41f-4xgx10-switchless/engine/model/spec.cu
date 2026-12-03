@@ -647,7 +647,7 @@ class RingComm final : public dspark::Comm {
   cudaStream_t pf_s_ = nullptr;
   cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
   bool pf_used_ = false;
-  static constexpr uint32_t kBlock = 131072;  // wide64: the one-pass drafter's 80 rows of wq_a + wkv (72 KB)
+  static constexpr uint32_t kBlock = 262144;  // wide64: 80 rows of wq_a + wkv (72 KB at TP=4, 144 KB at TP=2)
   comm::DevChannel ch_;
   uint32_t *send_, *recv_;
   float* f32_;
@@ -682,6 +682,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   if (!bound) die("model: bind_spec before bind");
   if (head_coded) die("model: bind_spec after code_head (the FP8 head is made from the raw head)");
   if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: DSpark needs the whole model");
+  if (is_exl3) dsk::exl3_init();  // ensure split-K scratch exists before CUDA graph capture
   spec = std::make_unique<Spec>();
   Spec& sp = *spec;
   sp.comm = std::make_unique<RingComm>(ch);
@@ -691,23 +692,58 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   // the drafter's mHC projections and router rows whole on every rank (dspark.h BlockW): 9 collectives fewer
   // in each draft, the same bits
   dspark::Weights dw = draft ? dspark::weights_from({draft, &wf}) : dspark::weights_from({&wf});
+  const int hc_part = kHcDim / kRanks;
   float* hc_tmp = dalloc<float>((size_t)kMix * kHcDim);
+  bf16* gate_bf_tmp = nullptr;
+  uint8_t* gate_l2_tmp = nullptr;
+  bf16* mh_bf_tmp = nullptr;
   for (dspark::BlockW& b : dw.b) {
     for (int h = 0; h < 2; ++h) {
       float* all = dalloc<float>((size_t)kMix * kHcDim);
-      comm::allgather(ch, h ? b.ffn_fn : b.attn_fn, hc_tmp, (size_t)kMix * kDim * 4, st);  // rank r: [24][5120r, +5120)
+      comm::allgather(ch, h ? b.ffn_fn : b.attn_fn, hc_tmp, (size_t)kMix * hc_part * 4, st);
       for (int r = 0; r < kRanks; ++r)
-        CUDA_CHECK(cudaMemcpy2DAsync(all + (size_t)kDim * r, (size_t)kHcDim * 4, hc_tmp + (size_t)kMix * kDim * r,
-                                     (size_t)kDim * 4, (size_t)kDim * 4, kMix, cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaMemcpy2DAsync(all + (size_t)hc_part * r, (size_t)kHcDim * 4,
+                                     hc_tmp + (size_t)kMix * hc_part * r, (size_t)hc_part * 4, (size_t)hc_part * 4,
+                                     kMix, cudaMemcpyDeviceToDevice, st));
       (h ? b.ffn_fn_all : b.attn_fn_all) = all;
       sp.whole.push_back(all);
     }
     uint8_t* g = dalloc<uint8_t>((size_t)dspark::kExperts * kDim * 2);  // the L2 tiles of 8 rows concatenate
-    comm::allgather(ch, b.gate, g, (size_t)dspark::kExperts / kRanks * kDim * 2, st);
+    if (b.gate_f16) {
+      if (!gate_bf_tmp) {
+        gate_bf_tmp = dalloc<bf16>((size_t)dspark::kGatePart * kDim);
+        gate_l2_tmp = dalloc<uint8_t>((size_t)dspark::kGatePart * kDim * 2);
+      }
+      dsk::f16_to_bf16(b.gate_f16, gate_bf_tmp, (size_t)dspark::kGatePart * kDim, st);
+      dsk::tile_fp8(reinterpret_cast<const uint8_t*>(gate_bf_tmp), gate_l2_tmp, dspark::kGatePart, kDim * 2, st);
+      comm::allgather(ch, gate_l2_tmp, g, (size_t)dspark::kGatePart * kDim * 2, st);
+    } else {
+      comm::allgather(ch, b.gate, g, (size_t)dspark::kGatePart * kDim * 2, st);
+    }
     b.gate_all = g;
     sp.whole.push_back(g);
+    if (b.gate_bias_f16) {
+      float* gb = dalloc<float>(dspark::kExperts);
+      dsk::f16_to_f32(b.gate_bias_f16, gb, dspark::kExperts, st);
+      b.gate_bias = gb;
+      sp.whole.push_back(gb);
+    }
   }
-  if (opt.draft_fp8 || opt.draft_head4) {
+  if (dw.conf_f16) {
+    uint16_t* cf = dalloc<uint16_t>(kDim + dspark::kMarkov);
+    dsk::f16_to_bf16(dw.conf_f16, reinterpret_cast<bf16*>(cf), kDim + dspark::kMarkov, st);
+    dw.conf = cf;
+    sp.whole.push_back(cf);
+  }
+  if (dw.markov_head_f16) {
+    mh_bf_tmp = dalloc<bf16>((size_t)dspark::kVocabRank * dspark::kMarkov);
+    uint8_t* mh_l2 = dalloc<uint8_t>((size_t)dspark::kVocabRank * dspark::kMarkov * 2);
+    dsk::f16_to_bf16(dw.markov_head_f16, mh_bf_tmp, (size_t)dspark::kVocabRank * dspark::kMarkov, st);
+    dsk::tile_fp8(reinterpret_cast<const uint8_t*>(mh_bf_tmp), mh_l2, dspark::kVocabRank, dspark::kMarkov * 2, st);
+    dw.markov_head = mh_l2;
+    sp.whole.push_back(mh_l2);
+  }
+  if (!is_exl3 && (opt.draft_fp8 || opt.draft_head4)) {
     uint8_t* q = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim);
     uint8_t* s = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim / 1024);
     dspark::head_fp8(dw.head, q, s, st);
@@ -809,6 +845,9 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   }
   sync();
   cudaFree(hc_tmp);
+  if (gate_bf_tmp) cudaFree(gate_bf_tmp);
+  if (gate_l2_tmp) cudaFree(gate_l2_tmp);
+  if (mh_bf_tmp) cudaFree(mh_bf_tmp);
   sp.draft = std::make_unique<dspark::Draft>(dw, rank, sp.comm.get(), sp.rope, nunits);
   sp.draft->use_slot(cur_unit);
   if (opt.tree_probe) sp.draft->enable_probe();

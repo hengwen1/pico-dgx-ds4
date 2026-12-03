@@ -18,7 +18,7 @@ constexpr int kRowS = kHead + 8;  // padded smem row (bf16 elements): 16 B shift
 constexpr int kPS = kBlk + 8;
 constexpr int kWinBlocks = kWindow / kBlk;
 constexpr int kWinBlocksMax = 3;     // with explicit bounds: up to 192 window keys (DSpark: 128 main + the 5 drafts)
-constexpr size_t kAttnSmem = (size_t)(kHeads + kBlk) * kRowS * 2 + kHeads * kPS * 2 + 2 * 4 * kHeads * 4 + kBlk * 4;
+constexpr size_t kAttnSmem = (size_t)(kTileHeads + kBlk) * kRowS * 2 + kTileHeads * kPS * 2 + 2 * 4 * kTileHeads * 4 + kBlk * 4;
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
   uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
@@ -80,20 +80,20 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
   if (threadIdx.x < 16) e2m1_lut[threadIdx.x] = e2m1_to_f(threadIdx.x);
   pdl_wait();
   uint16_t* qs = reinterpret_cast<uint16_t*>(smem_raw);  // [16][kRowS]
-  uint16_t* ks = qs + kHeads * kRowS;                    // [64][kRowS]
+  uint16_t* ks = qs + kTileHeads * kRowS;                // [64][kRowS]
   uint16_t* ps = ks + kBlk * kRowS;                      // [16][kPS]
-  float* red = reinterpret_cast<float*>(ps + kHeads * kPS);  // [2][4][16]
-  int* kvalid = reinterpret_cast<int*>(red + 2 * 4 * kHeads);
-  int r = blockIdx.y, split = blockIdx.x;
+  float* red = reinterpret_cast<float*>(ps + kTileHeads * kPS);  // [2][4][16]
+  int* kvalid = reinterpret_cast<int*>(red + 2 * 4 * kTileHeads);
+  int r = blockIdx.y, split = blockIdx.x, hg = blockIdx.z, h0 = hg * kTileHeads;
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   int p = a.pos[r];
   const Window win = win_at(a.win, r);  // the row's session's
   const Compressed ckv = ckv_at(a.ckv, r);
   int whi = a.wb.hi ? a.wb.hi[r] : p, wlo = max(0, a.wb.lo ? a.wb.lo[r] : whi - (kWindow - 1));
   const float2* tb = a.table + (size_t)p * 32;
-  const uint16_t* qrow = a.q + (size_t)r * kHeads * kHead;
+  const uint16_t* qrow = a.q + ((size_t)r * kHeads + h0) * kHead;
 #pragma unroll
-  for (int it = 0; it < kHeads * kHead / 8 / 128; ++it) {  // every load in flight at once
+  for (int it = 0; it < kTileHeads * kHead / 8 / 128; ++it) {  // every load in flight at once
     int i = threadIdx.x + 128 * it;
     int h = i >> 6, c = (i & 63) * 8;
     uint4 v = *reinterpret_cast<const uint4*>(qrow + h * kHead + c);
@@ -209,15 +209,15 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
       mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, o2));
     }
     if (t == 0) {
-      red[warp * kHeads + g] = mx0;
-      red[warp * kHeads + g + 8] = mx1;
+      red[warp * kTileHeads + g] = mx0;
+      red[warp * kTileHeads + g + 8] = mx1;
     }
     __syncthreads();
     float mn0 = m0, mn1 = m1;
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
-      mn0 = fmaxf(mn0, red[w * kHeads + g]);
-      mn1 = fmaxf(mn1, red[w * kHeads + g + 8]);
+      mn0 = fmaxf(mn0, red[w * kTileHeads + g]);
+      mn1 = fmaxf(mn1, red[w * kTileHeads + g + 8]);
     }
     float sum0 = 0.f, sum1 = 0.f;
 #pragma unroll
@@ -236,16 +236,16 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
       sum1 = __fadd_rn(sum1, __shfl_xor_sync(0xffffffffu, sum1, o2));
     }
     if (t == 0) {
-      red[4 * kHeads + warp * kHeads + g] = sum0;
-      red[4 * kHeads + warp * kHeads + g + 8] = sum1;
+      red[4 * kTileHeads + warp * kTileHeads + g] = sum0;
+      red[4 * kTileHeads + warp * kTileHeads + g + 8] = sum1;
     }
     __syncthreads();
     float al0 = expf(__fsub_rn(m0, mn0)), al1 = expf(__fsub_rn(m1, mn1));
     float bs0 = 0.f, bs1 = 0.f;
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
-      bs0 = __fadd_rn(bs0, red[4 * kHeads + w * kHeads + g]);
-      bs1 = __fadd_rn(bs1, red[4 * kHeads + w * kHeads + g + 8]);
+      bs0 = __fadd_rn(bs0, red[4 * kTileHeads + w * kTileHeads + g]);
+      bs1 = __fadd_rn(bs1, red[4 * kTileHeads + w * kTileHeads + g + 8]);
     }
     l0 = __fadd_rn(__fmul_rn(l0, al0), bs0);
     l1 = __fadd_rn(__fmul_rn(l1, al1), bs1);
@@ -273,8 +273,8 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
     }
   }
   if (a.splits == 1) {
-    float d0 = __fadd_rn(l0, expf(__fsub_rn(a.sink[g], m0))), d1 = __fadd_rn(l1, expf(__fsub_rn(a.sink[g + 8], m1)));
-    uint16_t* orow = a.out + (size_t)r * kHeads * kHead;
+    float d0 = __fadd_rn(l0, expf(__fsub_rn(a.sink[h0 + g], m0))), d1 = __fadd_rn(l1, expf(__fsub_rn(a.sink[h0 + g + 8], m1)));
+    uint16_t* orow = a.out + ((size_t)r * kHeads + h0) * kHead;
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
       int d = warp * 128 + i * 8 + 2 * t;
@@ -284,7 +284,7 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
           finish_pair(__fdiv_rn(o[i][2], d1), __fdiv_rn(o[i][3], d1), d, tb);
     }
   } else {
-    size_t base = ((size_t)r * a.splits + split) * kHeads;
+    size_t base = ((size_t)r * a.splits + split) * kHeads + h0;
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
       int d = warp * 128 + i * 8 + 2 * t;
@@ -367,7 +367,7 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, 
   a.out = out;
   a.po = scratch.o;
   a.pml = scratch.ml;
-  launch(attn_kernel, dim3(a.splits, rows), dim3(128), kAttnSmem, s, pdl, a);
+  launch(attn_kernel, dim3(a.splits, rows, kHeadGroups), dim3(128), kAttnSmem, s, pdl, a);
   CUDA_CHECK(cudaGetLastError());
   if (a.splits > 1) {
     launch(attn_combine_kernel, dim3(rows, kHeads), dim3(kHead / 4), 0, s, pdl, (const float*)scratch.o,

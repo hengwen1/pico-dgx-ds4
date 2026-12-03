@@ -27,8 +27,10 @@ namespace dsk {
 namespace {
 
 using attn::kHead;
+using attn::kHeadGroups;
 using attn::kHeads;
 using attn::kRope;
+using attn::kTileHeads;
 using attn::kWindow;
 
 constexpr int kThreads = 256;
@@ -43,11 +45,11 @@ constexpr int kOffCode = 0;
 constexpr int kOffScl = kOffCode + 2 * kCodeB;
 constexpr int kOffValid = kOffScl + 2 * kSclB;
 constexpr int kOffQ = kOffValid + 2 * kBlk;
-constexpr int kOffTk = kOffQ + kHeads * kHead * 2;
+constexpr int kOffTk = kOffQ + kTileHeads * kHead * 2;
 constexpr int kOffSx = kOffTk + kMaxK * 4;
 constexpr int kOffRed = kOffSx + 8 * 32 * 8 * 4;
-constexpr int kOffP = kOffRed + 2 * 4 * kHeads * 4;
-constexpr int kOffTab = kOffP + kHeads * kPS * 2;  // RoPE cos/sin of dims 448..511 at a row's pos, 2 slots
+constexpr int kOffP = kOffRed + 2 * 4 * kTileHeads * 4;
+constexpr int kOffTab = kOffP + kTileHeads * kPS * 2;  // RoPE cos/sin of dims 448..511 at a row's pos, 2 slots
 constexpr int kSmem = kOffTab + 2 * (kRope / 2) * 8;
 static_assert(kSmem <= 101376, "shared memory");
 
@@ -109,10 +111,10 @@ __device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, 
     }
   }
 }
-// row r's q, and its RoPE table row (pos p) into table slot `slot`
-__device__ __forceinline__ void issue_q(const PArgs& a, uint8_t* sm, int r, int p, int slot) {
-  const uint8_t* src = reinterpret_cast<const uint8_t*>(a.q + (size_t)r * kHeads * kHead);
-  for (int i = threadIdx.x; i < kHeads * 64; i += kThreads)
+// row r's q (head group starting at h0), and its RoPE table row (pos p) into table slot `slot`
+__device__ __forceinline__ void issue_q(const PArgs& a, uint8_t* sm, int r, int h0, int p, int slot) {
+  const uint8_t* src = reinterpret_cast<const uint8_t*>(a.q + ((size_t)r * kHeads + h0) * kHead);
+  for (int i = threadIdx.x; i < kTileHeads * 64; i += kThreads)
     pa::cp16(sm + kOffQ + (i >> 6) * 1024 + qswz(i >> 6, i & 63) * 16, src + i * 16, true);
   if (threadIdx.x < kRope / 4)
     pa::cp16(sm + kOffTab + slot * kRope * 4 + threadIdx.x * 16,
@@ -271,16 +273,17 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, kg = w >> 1, dg = w & 1, g = lane >> 2, t = lane & 3;
   float* sx = reinterpret_cast<float*>(sm + kOffSx);
   float* red_m = reinterpret_cast<float*>(sm + kOffRed);
-  float* red_l = red_m + 4 * kHeads;
+  float* red_l = red_m + 4 * kTileHeads;
   uint16_t* ps = reinterpret_cast<uint16_t*>(sm + kOffP);
   const int G = gridDim.x;
+  const int h0 = (int)blockIdx.y * kTileHeads;
   const int nrows = a.rows > (int)blockIdx.x ? (a.rows - 1 - (int)blockIdx.x) / G + 1 : 0;
   const int nitems = nrows * a.nb;
   if (nitems == 0) return;
   // positions of this row and the next (read a row ahead: the window loads and the q / table prefetch
   // need them before their row starts)
   int p_cur = __ldg(a.pos + blockIdx.x), p_nxt = (int)blockIdx.x + G < a.rows ? __ldg(a.pos + blockIdx.x + G) : 0;
-  issue_q(a, sm, blockIdx.x, p_cur, 0);
+  issue_q(a, sm, blockIdx.x, h0, p_cur, 0);
   issue_block(a, sm, p_cur, 0, 0);
   pa::cp_commit();
 
@@ -307,7 +310,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
     // block 1 the next row's q (this row's was read at block 0)
     if (it + 1 < nitems) issue_block(a, sm, b + 1 < a.nb ? p_cur : p_nxt, b + 1 < a.nb ? b + 1 : 0, st ^ 1);
     if (b == 0 && a.kmax > 0) issue_tk(a, sm, r);
-    if (b == 1 && r + G < a.rows) issue_q(a, sm, r + G, p_nxt, (ri + 1) & 1);
+    if (b == 1 && r + G < a.rows) issue_q(a, sm, r + G, h0, p_nxt, (ri + 1) & 1);
     pa::cp_commit();
 
     const uint8_t* cod = sm + kOffCode + st * kCodeB;
@@ -352,8 +355,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
       mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, x));
     }
     if (dg == 0 && t == 0) {
-      red_m[kg * kHeads + g] = mx0;
-      red_m[kg * kHeads + g + 8] = mx1;
+      red_m[kg * kTileHeads + g] = mx0;
+      red_m[kg * kTileHeads + g + 8] = mx1;
     }
     // P = exp(s - m) rounded to bf16 into ps (dim half 0 writes), block sums of the fp32 p into red_l
     auto make_p = [&](float mm0, float mm1) {
@@ -376,8 +379,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
         sum1 = __fadd_rn(sum1, __shfl_xor_sync(0xffffffffu, sum1, x));
       }
       if (dg == 0 && t == 0) {
-        red_l[kg * kHeads + g] = sum0;
-        red_l[kg * kHeads + g + 8] = sum1;
+        red_l[kg * kTileHeads + g] = sum0;
+        red_l[kg * kTileHeads + g + 8] = sum1;
       }
     };
     if (b > 0) make_p(m0, m1);
@@ -385,8 +388,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
       float bm0 = red_m[g], bm1 = red_m[g + 8];
 #pragma unroll
       for (int q = 1; q < 4; ++q) {
-        bm0 = fmaxf(bm0, red_m[q * kHeads + g]);
-        bm1 = fmaxf(bm1, red_m[q * kHeads + g + 8]);
+        bm0 = fmaxf(bm0, red_m[q * kTileHeads + g]);
+        bm1 = fmaxf(bm1, red_m[q * kTileHeads + g + 8]);
       }
       const float mn0 = fmaxf(m0, bm0), mn1 = fmaxf(m1, bm1);
       const float al0 = expf(__fsub_rn(m0, mn0)), al1 = expf(__fsub_rn(m1, mn1));
@@ -404,18 +407,18 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
       make_p(m0, m1);
       __syncthreads();
     }
-    l0 = __fadd_rn(l0, __fadd_rn(__fadd_rn(__fadd_rn(red_l[g], red_l[kHeads + g]), red_l[2 * kHeads + g]),
-                                 red_l[3 * kHeads + g]));
-    l1 = __fadd_rn(l1, __fadd_rn(__fadd_rn(__fadd_rn(red_l[g + 8], red_l[kHeads + g + 8]), red_l[2 * kHeads + g + 8]),
-                                 red_l[3 * kHeads + g + 8]));
+    l0 = __fadd_rn(l0, __fadd_rn(__fadd_rn(__fadd_rn(red_l[g], red_l[kTileHeads + g]), red_l[2 * kTileHeads + g]),
+                                 red_l[3 * kTileHeads + g]));
+    l1 = __fadd_rn(l1, __fadd_rn(__fadd_rn(__fadd_rn(red_l[g + 8], red_l[kTileHeads + g + 8]), red_l[2 * kTileHeads + g + 8]),
+                                 red_l[3 * kTileHeads + g + 8]));
     if (b < 2)
       pv_block<true>(cod, scl, ps, w, o);
     else
       pv_block<false>(cod, scl, ps, w, o);
 
     if (b == a.nb - 1) {  // finish the row: sink, normalise, bf16, inverse RoPE
-      const float d0 = __fadd_rn(l0, expf(__fsub_rn(__ldg(a.sink + g), m0)));
-      const float d1 = __fadd_rn(l1, expf(__fsub_rn(__ldg(a.sink + g + 8), m1)));
+      const float d0 = __fadd_rn(l0, expf(__fsub_rn(__ldg(a.sink + h0 + g), m0)));
+      const float d1 = __fadd_rn(l1, expf(__fsub_rn(__ldg(a.sink + h0 + g + 8), m1)));
       const int dbase = 64 * w + 16 * t;
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
@@ -427,7 +430,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
           wv[4 + i] = finish_pair(__fdiv_rn(o[2 * i][2 * hh + 1], dd), __fdiv_rn(o[2 * i + 1][2 * hh + 1], dd),
                                   dbase + 8 + 2 * i, tb);
         }
-        uint4* dst = reinterpret_cast<uint4*>(a.out + ((size_t)r * kHeads + g + 8 * hh) * kHead + dbase);
+        uint4* dst = reinterpret_cast<uint4*>(a.out + ((size_t)r * kHeads + h0 + g + 8 * hh) * kHead + dbase);
         dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
         dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
       }
@@ -463,7 +466,7 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2
   a.sink = sink;
   a.scale = (float)std::pow(512.0, -0.5);
   a.out = out;
-  attn_p_kernel<<<std::min(rows, nsm), kThreads, kSmem, s>>>(a);
+  attn_p_kernel<<<dim3(std::min(rows, nsm), kHeadGroups), kThreads, kSmem, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }
 
