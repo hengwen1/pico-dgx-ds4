@@ -1232,7 +1232,21 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     if (wide) dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
     else dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
     if (route_shift) route_rotate<<<R, 128, 0, st>>>(gl, route_shift, route_group);
-    dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
+    static const auto ex_oea = [] {
+      int k0 = 0, kp = 0, mr = 9, wk0 = 0, wkp = 0;
+      if (const char* e = getenv("DSGB10_OEA")) std::sscanf(e, "%d,%d,%d", &k0, &kp, &mr);
+      if (const char* ew = getenv("DSGB10_WIDE_OEA")) std::sscanf(ew, "%d,%d", &wk0, &wkp);
+      return std::tuple<int, int, int, int, int>{k0, kp, mr, wk0, wkp};
+    }();
+    const int oea_k0 = (wide && std::get<3>(ex_oea) > 0) ? std::get<3>(ex_oea) : std::get<0>(ex_oea);
+    const int oea_kp = (wide && std::get<3>(ex_oea) > 0) ? std::get<4>(ex_oea) : std::get<1>(ex_oea);
+    const int oea_mr = std::get<2>(ex_oea);
+    const int* osess = oea_solo() ? nullptr : in_d->sess;  // exact: no re-routing of one session's rows
+    if (oea_k0 > 0 && (wide || R >= oea_mr))
+      dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea_k0, oea_kp, st, osess,
+                           &in_d->rows);
+    else
+      dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
     if (wide) {
       dsk::moe_exl3_prefill(y, R, ridx, rwts, kExperts, w.ex_moe, kDim, kInterPart, w.ex_moe_bpw, ex_gemm_ws, ymoe, st);
       dsk::gemm_exl3_p(y, R, w.ex_sh1.trellis, w.ex_sh1.suh, w.ex_sh1.svh, kInterPart, kDim, w.ex_sh1.bpw, nullptr,
