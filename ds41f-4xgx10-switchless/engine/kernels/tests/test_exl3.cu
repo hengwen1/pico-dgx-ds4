@@ -2,6 +2,7 @@
 // Usage: test_exl3 [--ckpt <EXL3_SAFETENSORS_DIR>] [--bench]
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -814,6 +815,86 @@ void test_exl3_helpers(std::mt19937& rng) {
     bool ok = (max_diff == 0.0);
     if (!ok) ++g_fails;
     std::printf("[%-26s] max_diff=%.3e  %s\n", "gemm_bf16_p_yb (f16->l2)", max_diff, ok ? "PASS" : "FAIL");
+  }
+
+  // 7. f16_to_fp8_block32: exact round-trip for E4M3*2^e values + gemv_fp8 parity vs gemv_bf16
+  {
+    const int N = 256, K = 512;
+    std::vector<uint8_t> hq_ref(N * K), hs_ref((N / 32) * (K / 32));
+    std::vector<__half> hf16(N * K);
+    std::uniform_int_distribution<int> edist(122, 130);
+    for (int bn = 0; bn < N / 32; ++bn) {
+      for (int bk = 0; bk < K / 32; ++bk) {
+        uint8_t e = (uint8_t)edist(rng);
+        hs_ref[bn * (K / 32) + bk] = e;
+        float sc = std::ldexp(1.0f, (int)e - 127);
+        for (int r = 0; r < 32; ++r) {
+          for (int c = 0; c < 32; ++c) {
+            float v = nd(rng) * 100.f;
+            uint8_t q = (uint8_t)__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+            if (r == 0 && c == 0) q = (uint8_t)__nv_cvt_float_to_fp8(448.f, __NV_SATFINITE, __NV_E4M3);
+            hq_ref[(bn * 32 + r) * K + bk * 32 + c] = q;
+            __nv_fp8_e4m3 fp8; fp8.__x = q;
+            hf16[(bn * 32 + r) * K + bk * 32 + c] = __float2half((float)fp8 * sc);
+          }
+        }
+      }
+    }
+    Dev<__half> df16(N * K);
+    Dev<uint8_t> dq(N * K), ds((N / 32) * (K / 32));
+    df16.h2d(hf16);
+    dsk::f16_to_fp8_block32(df16.p, dq.p, ds.p, N, K, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<uint8_t> hq_out, hs_out;
+    dq.d2h(hq_out); ds.d2h(hs_out);
+    double max_err = 0.0;
+    for (int r = 0; r < N; ++r) {
+      for (int c = 0; c < K; ++c) {
+        uint8_t e = hs_out[(r / 32) * (K / 32) + (c / 32)];
+        __nv_fp8_e4m3 fp8; fp8.__x = hq_out[r * K + c];
+        float rec = (float)fp8 * std::ldexp(1.0f, (int)e - 127);
+        max_err = std::max(max_err, (double)std::fabs(rec - __half2float(hf16[r * K + c])));
+      }
+    }
+    bool ok = (max_err == 0.0);
+    if (!ok) ++g_fails;
+    std::printf("[%-26s] max_err=%.3e  %s\n", "f16_to_fp8_block32", max_err, ok ? "PASS" : "FAIL");
+  }
+
+  // 8. gemv_exl3_pair bit-exact parity vs two separate gemv_exl3 calls (M=1, 6, 12; 5 bpw)
+  {
+    const int K = 5120, N0 = 640, N1 = 256, bpw = 5;
+    const size_t pu16 = dsk::exl3_packed_u16(bpw);
+    std::vector<uint16_t> t0((size_t)(K / 16) * (N0 / 16) * pu16), t1((size_t)(K / 16) * (N1 / 16) * pu16);
+    for (auto& v : t0) v = (uint16_t)rng();
+    for (auto& v : t1) v = (uint16_t)rng();
+    std::vector<__half> su0(K), su1(K), sv0(N0), sv1(N1);
+    for (int i = 0; i < K; ++i) su0[i] = __float2half((rng() & 1) ? 1.f : -1.f), su1[i] = __float2half((rng() & 1) ? 1.f : -1.f);
+    for (int i = 0; i < N0; ++i) sv0[i] = __float2half(0.05f * nd(rng));
+    for (int i = 0; i < N1; ++i) sv1[i] = __float2half(0.05f * nd(rng));
+    Dev<uint16_t> dt0(t0.size()), dt1(t1.size()); dt0.h2d(t0); dt1.h2d(t1);
+    Dev<__half> dsu0(K), dsu1(K), dsv0(N0), dsv1(N1), dxh(2 * 16 * K);
+    dsu0.h2d(su0); dsu1.h2d(su1); dsv0.h2d(sv0); dsv1.h2d(sv1);
+    double max_diff = 0.0;
+    for (int M : {1, 6, 12}) {
+      std::vector<__nv_bfloat16> hx(M * K);
+      for (auto& v : hx) v = __float2bfloat16_rn(nd(rng));
+      Dev<__nv_bfloat16> dx(M * K), r0(M * N0), r1(M * N1), p0(M * N0), p1(M * N1);
+      dx.h2d(hx);
+      dsk::gemv_exl3(dx.p, M, dt0.p, dsu0.p, dsv0.p, N0, K, bpw, nullptr, r0.p, dxh.p, 0);
+      dsk::gemv_exl3(dx.p, M, dt1.p, dsu1.p, dsv1.p, N1, K, bpw, nullptr, r1.p, dxh.p, 0);
+      dsk::gemv_exl3_pair(dx.p, M, dt0.p, dsu0.p, dsv0.p, N0, p0.p, dt1.p, dsu1.p, dsv1.p, N1, p1.p, K, bpw, dxh.p, 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      std::vector<__nv_bfloat16> hr0, hr1, hp0, hp1;
+      r0.d2h(hr0); r1.d2h(hr1); p0.d2h(hp0); p1.d2h(hp1);
+      for (size_t i = 0; i < hr0.size(); ++i)
+        max_diff = std::max(max_diff, (double)std::fabs(__bfloat162float(hr0[i]) - __bfloat162float(hp0[i])));
+      for (size_t i = 0; i < hr1.size(); ++i)
+        max_diff = std::max(max_diff, (double)std::fabs(__bfloat162float(hr1[i]) - __bfloat162float(hp1[i])));
+    }
+    bool ok = (max_diff == 0.0);
+    if (!ok) ++g_fails;
+    std::printf("[%-26s] max_diff=%.3e  %s\n", "gemv_exl3_pair (M=1,6,12)", max_diff, ok ? "PASS" : "FAIL");
   }
 }
 

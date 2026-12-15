@@ -1334,10 +1334,16 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
     tap_mix(taps.mix[i][0], b.pre, b.post, b.comb, s);
     tap(taps.attn_in[i], b.y, rows_bytes, s);
     if (w_.is_exl3) {
-      dsk::gemv_exl3(bf(b.y), nd, w.ex_wqa.trellis, w.ex_wqa.suh, w.ex_wqa.svh, kQaPart, kDim, w.ex_wqa.bpw,
-                     nullptr, bf(b.qa_r), b.ex_xh, s);
-      dsk::gemv_exl3(bf(b.y), nd, w.ex_wkv.trellis, w.ex_wkv.suh, w.ex_wkv.svh, kKvPart, kDim, w.ex_wkv.bpw,
-                     nullptr, bf(b.kvp_r), b.ex_xh, s);
+      if (w.ex_wqa.bpw == w.ex_wkv.bpw) {
+        dsk::gemv_exl3_pair(bf(b.y), nd, w.ex_wqa.trellis, w.ex_wqa.suh, w.ex_wqa.svh, kQaPart, bf(b.qa_r),
+                            w.ex_wkv.trellis, w.ex_wkv.suh, w.ex_wkv.svh, kKvPart, bf(b.kvp_r),
+                            kDim, w.ex_wqa.bpw, b.ex_xh, s);
+      } else {
+        dsk::gemv_exl3(bf(b.y), nd, w.ex_wqa.trellis, w.ex_wqa.suh, w.ex_wqa.svh, kQaPart, kDim, w.ex_wqa.bpw,
+                       nullptr, bf(b.qa_r), b.ex_xh, s);
+        dsk::gemv_exl3(bf(b.y), nd, w.ex_wkv.trellis, w.ex_wkv.suh, w.ex_wkv.svh, kKvPart, kDim, w.ex_wkv.bpw,
+                       nullptr, bf(b.kvp_r), b.ex_xh, s);
+      }
     } else {
       const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.qa_r), kQaPart}, {w.wkv, w.wkv_s, bf(b.kvp_r), kKvPart}};
       dsk::gemv_fp8_multi(b.xq, b.xs, nd, seg, 2, kDim, c8k, s);

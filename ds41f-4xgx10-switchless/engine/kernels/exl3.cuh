@@ -113,7 +113,7 @@ __device__ __forceinline__ void dq8_mul1(const uint32_t* ptr, int lane, __half2 
     const uint32_t w3 = bfe16_const<10>(t7);
     const uint32_t w2 = bfe16_const<13>(t7);
     const uint32_t w1 = bfe16_const<15>(t7);
-    const uint32_t w0 = fshift(b, a, s2 + 18) & 0xffffu;
+    const uint32_t w0 = fshf_imm<18>(t7, a >> s2) & 0xffffu;
     frag0[0] = decode_mul1_2(w0, w1);
     frag0[1] = decode_mul1_2(w2, w3);
     frag1[0] = decode_mul1_2(w4, w5);
@@ -133,7 +133,7 @@ __device__ __forceinline__ void dq8_mul1(const uint32_t* ptr, int lane, __half2 
     const uint32_t w6 = bfe16_const<3>(t7);
     const uint32_t w5 = bfe16_const<6>(t7);
     const uint32_t w4 = bfe16_const<9>(t7);
-    const uint32_t t3 = fshift(b, a, s2 + 12);
+    const uint32_t t3 = fshf_imm<12>(t7, a >> s2);
     const uint32_t w3 = t3 & 0xffffu;
     const uint32_t w2 = bfe16_const<3>(t3);
     const uint32_t w1 = bfe16_const<6>(t3);
@@ -159,9 +159,54 @@ __device__ __forceinline__ void dq8_mul1(const uint32_t* ptr, int lane, __half2 
     frag0[1] = decode_mul1_2(w2, w3);
     frag1[0] = decode_mul1_2(w4, w5);
     frag1[1] = decode_mul1_2(w6, w7);
-  } else if constexpr (BPW == 5 || BPW == 6) {
-    dq4_mul1<BPW>(ptr, t_offset, frag0);
-    dq4_mul1<BPW>(ptr, t_offset + 4, frag1);
+  } else if constexpr (BPW == 5) {
+    // Direct 3-word decode (40 bits/lane, byte-aligned shift sh in {0,8,16,24}, zero 64-bit shifts).
+    constexpr int WORDS = 40;
+    const int b_hi = (lane + 1) * 40;
+    const int i2 = (b_hi - 1) >> 5;
+    const int i1 = i2 - 1;
+    const int i0 = i1 == 0 ? (WORDS - 1) : (i1 - 1);
+    const int sh = (-b_hi) & 31;
+    const uint32_t u0 = ptr[i0], u1 = ptr[i1], u2 = ptr[i2];
+    const uint32_t lo = __funnelshift_r(u2, u1, sh);
+    const uint32_t hi = __funnelshift_r(u1, u0, sh);
+    const uint32_t m = fshf_imm<20>(lo, hi);
+    const uint32_t w7 = lo & 0xffffu;
+    const uint32_t w6 = bfe16_const<5>(lo);
+    const uint32_t w5 = bfe16_const<10>(lo);
+    const uint32_t w4 = bfe16_const<15>(lo);
+    const uint32_t w3 = m & 0xffffu;
+    const uint32_t w2 = bfe16_const<5>(m);
+    const uint32_t w1 = bfe16_const<10>(m);
+    const uint32_t w0 = bfe16_const<15>(m);
+    frag0[0] = decode_mul1_2(w0, w1);
+    frag0[1] = decode_mul1_2(w2, w3);
+    frag1[0] = decode_mul1_2(w4, w5);
+    frag1[1] = decode_mul1_2(w6, w7);
+  } else if constexpr (BPW == 6) {
+    // Direct 3-word decode (48 bits/lane, halfword-aligned shift sh in {0,16}, zero 64-bit shifts).
+    constexpr int WORDS = 48;
+    const int b_hi = (lane + 1) * 48;
+    const int i2 = (b_hi - 1) >> 5;
+    const int i1 = i2 - 1;
+    const int i0 = i1 == 0 ? (WORDS - 1) : (i1 - 1);
+    const int sh = ((lane + 1) & 1) << 4;
+    const uint32_t u0 = ptr[i0], u1 = ptr[i1], u2 = ptr[i2];
+    const uint32_t lo = __funnelshift_r(u2, u1, sh);
+    const uint32_t hi = __funnelshift_r(u1, u0, sh);
+    const uint32_t m = fshf_imm<18>(lo, hi);
+    const uint32_t w7 = lo & 0xffffu;
+    const uint32_t w6 = bfe16_const<6>(lo);
+    const uint32_t w5 = bfe16_const<12>(lo);
+    const uint32_t w4 = m & 0xffffu;
+    const uint32_t w3 = bfe16_const<6>(m);
+    const uint32_t w2 = bfe16_const<12>(m);
+    const uint32_t w1 = bfe16_const<4>(hi);
+    const uint32_t w0 = bfe16_const<10>(hi);
+    frag0[0] = decode_mul1_2(w0, w1);
+    frag0[1] = decode_mul1_2(w2, w3);
+    frag1[0] = decode_mul1_2(w4, w5);
+    frag1[1] = decode_mul1_2(w6, w7);
   } else if constexpr (BPW == 7) {
     const int i0 = (56 * lane + 1783) >> 5;
     const int idx0 = i0 >= 56 ? i0 - 56 : i0;

@@ -435,8 +435,12 @@ Args parse(int argc, char** argv) {
     else if (s == "--spec-row-ms") {
       const std::string v = val();
       float* r = a.spec_row_ms;
-      if (std::sscanf(v.c_str(), "%f,%f,%f,%f,%f,%f", &r[0], &r[1], &r[2], &r[3], &r[4], &r[5]) != 6)
-        die("--spec-row-ms takes the ms of a step verifying 0..5 drafts, six of them");
+      const int n = std::sscanf(v.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f",
+                                &r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6], &r[7]);
+      if (n < 6) die("--spec-row-ms takes 6..8 ms values for steps verifying 0..5 (or 0..7) drafts");
+      const float step = r[5] - r[4];
+      if (n < 7) r[6] = r[5] + step;
+      if (n < 8) r[7] = r[6] + step;
     }
     else die("unknown argument %s", s.c_str());
   }

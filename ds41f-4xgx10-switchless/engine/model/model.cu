@@ -496,6 +496,28 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       if (is_exl3 && wf.find(c + "wkv.trellis") != nullptr) {
         w.ex_ckv = need_exl3(c + "wkv", kCompPart, kDim);
         if (ratio_of(L) > 1) w.ex_cgate = need_exl3(c + "wgate", kCompPart, kDim);
+      } else if (is_exl3) {
+        // 1214 EXL3 checkpoint leaves compressor.wkv/wgate unquantized F16: convert to BF16 and L2-tile in place
+        // so decode runs persistent tensor-core gemv_bf16 and prefill_alloc allgathers directly without re-tiling.
+        auto load_l2 = [&](const std::string& name) -> const uint8_t* {
+          const dsw::DeviceTensor& t = wf[name];
+          const int64_t rows = t.shape[0];
+          if (rows != kHead && rows != kCompPart) die("weights: %s has %lld rows", name.c_str(), (long long)rows);
+          const size_t n = (size_t)rows * kDim;
+          uint8_t* raw = need(name, t.dtype == DType::F16 ? DType::F16 : DType::BF16, {rows, kDim});
+          grow(n * 2);
+          if (t.dtype == DType::F16) {
+            dsk::f16_to_bf16(reinterpret_cast<const __half*>(raw), reinterpret_cast<bf16*>(scratch), n, st);
+            dsk::tile_fp8(scratch, raw, (int)rows, kDim * 2, st);
+          } else {
+            CUDA_CHECK(cudaMemcpyAsync(scratch, raw, n * 2, cudaMemcpyDeviceToDevice, st));
+            dsk::tile_fp8(scratch, raw, (int)rows, kDim * 2, st);
+          }
+          const size_t off_b = rows == kHead ? (size_t)kCompPart * rank * kDim * 2 : 0;
+          return raw + off_b;
+        };
+        w.c_wkv_l2 = load_l2(c + "wkv.weight");
+        if (ratio_of(L) > 1) w.c_wgate_l2 = load_l2(c + "wgate.weight");
       } else {
         // version 1 holds the whole compressor on every rank; this rank projects rows [kCompPart*r, +kCompPart)
         const dsw::DeviceTensor& t = wf[c + "wkv.weight"];
@@ -647,13 +669,16 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       if (is_exl3 && wf.find(p + "engram.wkv.trellis") != nullptr) {
         w.ex_ewkv = need_exl3(p + "engram.wkv", kEngramN, kEngramK);
       } else if (wf[p + "engram.wkv.weight"].dtype == DType::F16) {
-        // 1214 EXL3 checkpoint keeps engram.wkv in unquantized F16: convert to BF16 and L2-tile in place.
+        // 1214 EXL3 checkpoint stores upstream native FP8 (32x32 E4M3+E8M0) engram.wkv expanded to F16.
+        // Re-quantizing in place recovers exact native FP8 weights (0-error round-trip), halving decode/prefill
+        // bandwidth and saving 314 MiB of prefill gather memory.
         uint8_t* ew = need(p + "engram.wkv.weight", DType::F16, {kEngramN, kEngramK});
-        const size_t n = (size_t)kEngramN * kEngramK;
-        grow(n * 2);
-        dsk::f16_to_bf16(reinterpret_cast<const __half*>(ew), reinterpret_cast<bf16*>(scratch), n, st);
-        dsk::tile_fp8(scratch, ew, kEngramN, kEngramK * 2, st);
-        w.e_wkv_bf16 = ew;
+        uint8_t* es = dalloc<uint8_t>((size_t)(kEngramN / 32) * (kEngramK / 32));
+        grow((size_t)kEngramN * kEngramK);
+        dsk::f16_to_fp8_block32(reinterpret_cast<const __half*>(ew), scratch, es, kEngramN, kEngramK, st);
+        dsk::tile_fp8(scratch, ew, kEngramN, kEngramK, st);
+        w.e_wkv = ew;
+        w.e_skv = es;
       } else {
         uint8_t* ew = need(p + "engram.wkv.weight", DType::F8_E4M3, {kEngramN, kEngramK});
         w.e_skv = need(p + "engram.wkv.scale", DType::F8_E8M0, {kEngramN / 32, kEngramK / 32});
@@ -901,6 +926,10 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
                        ex_gemm_ws, st);
       dsk::gemm_exl3_p(y, R, w.ex_wkv.trellis, w.ex_wkv.suh, w.ex_wkv.svh, kKvPart, kDim, w.ex_wkv.bpw, nullptr, pkv,
                        ex_gemm_ws, st);
+    } else if (w.ex_wqa.bpw == w.ex_wkv.bpw) {
+      dsk::gemv_exl3_pair(y, R, w.ex_wqa.trellis, w.ex_wqa.suh, w.ex_wqa.svh, kQaPart, pqa,
+                          w.ex_wkv.trellis, w.ex_wkv.suh, w.ex_wkv.svh, kKvPart, pkv,
+                          kDim, w.ex_wqa.bpw, ex_xh, st);
     } else {
       dsk::gemv_exl3(y, R, w.ex_wqa.trellis, w.ex_wqa.suh, w.ex_wqa.svh, kQaPart, kDim, w.ex_wqa.bpw, nullptr, pqa,
                      ex_xh, st);
@@ -948,6 +977,22 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
         if (ncomp > 1)
           dsk::gemv_exl3(y, R, w.ex_cgate.trellis, w.ex_cgate.suh, w.ex_cgate.svh, kCompPart, kDim, w.ex_cgate.bpw, pcs,
                          nullptr, ex_xh, st);
+        else
+          ops::round_bf16(pck, (size_t)R * kCompPart, st);
+      }
+    } else if (w.c_wkv_l2) {
+      if (wide) {
+        dsk::gemm_bf16_p(y, R, w.c_wkv_l2, kCompPart, kDim, pck, st);
+        if (ncomp > 1)
+          dsk::gemm_bf16_p(y, R, w.c_wgate_l2, kCompPart, kDim, pcs, st);
+        else
+          ops::round_bf16(pck, (size_t)R * kCompPart, st);
+      } else {
+        dsk::GemvCfg cc{1, 1, 8};
+        cc.ring = 0;  // persistent 16-stage cp.async tensor-core BF16 GEMV
+        dsk::gemv_bf16(y, R, w.c_wkv_l2, kCompPart, kDim, pck, nullptr, cc, false, st);
+        if (ncomp > 1)
+          dsk::gemv_bf16(y, R, w.c_wgate_l2, kCompPart, kDim, pcs, nullptr, cc, false, st);
         else
           ops::round_bf16(pck, (size_t)R * kCompPart, st);
       }

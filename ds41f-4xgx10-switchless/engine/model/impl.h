@@ -62,6 +62,7 @@ struct LayerW {
   const float* sink;
   // compressor (kv sources): this rank's kCompPart rows of wkv / wgate, the norm, the index key projection
   const bf16 *c_wkv = nullptr, *c_wgate = nullptr, *c_norm = nullptr, *c_wk = nullptr, *c_knorm = nullptr;
+  const uint8_t *c_wkv_l2 = nullptr, *c_wgate_l2 = nullptr;  // L2-tiled BF16 compressor weights (1214 EXL3)
   // indexer (index sources; replicated)
   const uint8_t *ix_wqb = nullptr, *ix_sqb = nullptr;
   const bf16* ix_wproj = nullptr;

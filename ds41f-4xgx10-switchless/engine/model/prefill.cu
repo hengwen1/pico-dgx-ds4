@@ -119,7 +119,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     p.ex_sh_out = dalloc<bf16>((size_t)M * kDim);
     p.ex_sh_ws = dalloc<uint8_t>(std::max(dsk::gemm_exl3_p_workspace_bytes(M, kInterPart, kDim),
                                           dsk::gemm_exl3_p_workspace_bytes(M, kDim, kInterPart)));
-    p.ex_engram_x = dalloc<bf16>((size_t)Q * kEngramK);
+    if (lw[1].ex_ewkv.trellis || lw[1].e_wkv_bf16 || lw[14].ex_ewkv.trellis || lw[14].e_wkv_bf16)
+      p.ex_engram_x = dalloc<bf16>((size_t)Q * kEngramK);
   } else {
     p.moe_ws = dalloc<uint8_t>(dsk::moe_prefill_workspace_bytes(M, kExperts));
   }
@@ -221,6 +222,13 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
         if (w.ex_ckv.trellis) {
           gather_cols(w.ex_ckv, g.ex_ckv);
           if (w.ex_cgate.trellis) gather_cols(w.ex_cgate, g.ex_cgate);
+        } else if (w.c_wkv_l2) {
+          g.ckv = dalloc<uint8_t>((size_t)kHead * kDim * 2);
+          comm::allgather(ch, w.c_wkv_l2, g.ckv, (size_t)kCompPart * kDim * 2, st);
+          if (w.c_wgate_l2) {
+            g.cgate = dalloc<uint8_t>((size_t)kHead * kDim * 2);
+            comm::allgather(ch, w.c_wgate_l2, g.cgate, (size_t)kCompPart * kDim * 2, st);
+          }
         } else {
           g.ckv = dalloc<uint8_t>((size_t)kHead * kDim * 2);
           comm::allgather(ch, w.c_wkv, tmp, (size_t)kCompPart * kDim * 2, st);
@@ -235,6 +243,11 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       if (engram_layer(L) && store) {
         if (w.ex_ewkv.trellis) {
           gather_ranks(w.ex_ewkv, g.ex_ewkv, false);
+        } else if (w.e_wkv) {
+          g.ewkv = dalloc<uint8_t>(kRanks * ewb);
+          g.eskv = dalloc<uint8_t>(kRanks * esb);
+          const comm::AgSeg ge[2] = {{w.e_wkv, g.ewkv, ewb}, {w.e_skv, g.eskv, esb}};
+          comm::allgather_multi(ch, ge, 2, st);
         } else if (w.e_wkv_bf16) {
           const size_t ewb_bf = (size_t)kEngramN * kEngramK * 2;
           g.ewkv = dalloc<uint8_t>(kRanks * ewb_bf);

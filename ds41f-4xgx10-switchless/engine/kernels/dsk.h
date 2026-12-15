@@ -450,6 +450,7 @@ void swiglu_bf16(const __nv_bfloat16* gate_up1, const __nv_bfloat16* up3, __nv_b
 void add_f32_inplace(float* dst, const float* src, size_t n, cudaStream_t st);
 void f16_to_bf16(const __half* in, __nv_bfloat16* out, size_t n, cudaStream_t st);
 void f16_to_f32(const __half* in, float* out, size_t n, cudaStream_t st);
+void f16_to_fp8_block32(const __half* in, uint8_t* q, uint8_t* s, int N, int K, cudaStream_t st = nullptr);
 void mul_f32(const float* a, const float* b, float* out, size_t n, cudaStream_t st);
 // Pre-initialize EXL3 Split-K scratch buffer before CUDA graph capture.
 void exl3_init();
@@ -476,6 +477,13 @@ struct Exl3GemvGroup {
 };
 void gemv_exl3_grouped(const Exl3GemvGroup* groups, int G, int M, int N_grp, int K, int bpw,
                        __half* xh_scratch, cudaStream_t st, int ld_x = 0, int ld_y = 0, bool add_to_y = false);
+
+// Fused pair of Split-K EXL3 decode GEMVs sharing input x [M, K] and identical bpw (e.g. wq_a + wkv):
+// runs one k_had128_pair + one Split-K launch instead of four launches. xh_scratch needs 2 * M * K halfs.
+void gemv_exl3_pair(const __nv_bfloat16* x, int M,
+                    const uint16_t* tr0, const __half* suh0, const __half* svh0, int N0, __nv_bfloat16* yb0,
+                    const uint16_t* tr1, const __half* suh1, const __half* svh1, int N1, __nv_bfloat16* yb1,
+                    int K, int bpw, __half* xh_scratch, cudaStream_t st);
 
 // Fused EXL3 decode shared expert: y += (silu(x @ w1) * (x @ w3)) @ w2 (adds directly into fp32 y [M][D]).
 // Fuses w1 + w3 Split-K + SwiGLU + suh2 + had128 into one launch (when bpw1 == bpw3), then Split-K w2 add.
