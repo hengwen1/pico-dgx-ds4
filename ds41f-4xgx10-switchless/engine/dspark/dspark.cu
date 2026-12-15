@@ -698,9 +698,9 @@ struct Finder {
   Exl3Mat exl3(const std::string& base, int N, int K) const {
     const dsw::DeviceTensor& tr = need_t(base + ".trellis");
     if (tr.dtype != dsw::DType::EXL3 || tr.ndim != 3 || tr.shape[0] != K / 16 || tr.shape[1] != N / 16 ||
-        tr.shape[2] % 16 != 0)
+        !dsk::exl3_valid_dim(tr.shape[2]))
       die("dspark: %s.trellis bad shape/dtype (%s ndim=%d)", base.c_str(), dsw::dtype_name(tr.dtype), tr.ndim);
-    const int bpw = (int)(tr.shape[2] / 16);
+    const int bpw = dsk::exl3_bpw_from_dim(tr.shape[2]);
     const __half* suh = f16(base + ".suh", (uint64_t)K);
     const __half* svh = f16(base + ".svh", (uint64_t)N);
     return Exl3Mat{static_cast<const uint16_t*>(tr.data), suh, svh, N, K, bpw};
@@ -724,12 +724,12 @@ Weights weights_from(std::initializer_list<const dsw::WeightFile*> files) {
       {
         const dsw::DeviceTensor& tr = f.need_t(a + "wo_a.trellis");
         if (tr.dtype != dsw::DType::EXL3 || tr.ndim != 4 || tr.shape[0] != kOGroups || tr.shape[1] != kWoaK / 16 ||
-            tr.shape[2] != kOGroupRows / 16 || tr.shape[3] % 16 != 0)
+            tr.shape[2] != kOGroupRows / 16 || !dsk::exl3_valid_dim(tr.shape[3]))
           die("dspark: %swo_a.trellis bad shape/dtype", a.c_str());
-        const int bpw = (int)(tr.shape[3] / 16);
+        const int bpw = dsk::exl3_bpw_from_dim(tr.shape[3]);
         const __half* suh = f.f16(a + "wo_a.suh", (uint64_t)kOGroups * kWoaK);
         const __half* svh = f.f16(a + "wo_a.svh", (uint64_t)kOGroups * kOGroupRows);
-        const size_t tr_step = (size_t)(kWoaK / 16) * (kOGroupRows / 16) * (16 * bpw);
+        const size_t tr_step = (size_t)(kWoaK / 16) * (kOGroupRows / 16) * dsk::exl3_packed_u16(bpw);
         for (int g = 0; g < kOGroups; ++g)
           b.ex_woa[g] = {static_cast<const uint16_t*>(tr.data) + (size_t)g * tr_step, suh + (size_t)g * kWoaK,
                          svh + (size_t)g * kOGroupRows, kOGroupRows, kWoaK, bpw};
@@ -739,12 +739,12 @@ Weights weights_from(std::initializer_list<const dsw::WeightFile*> files) {
       const dsw::DeviceTensor& t3 = f.need_t(e + "w3.trellis");
       const dsw::DeviceTensor& t2 = f.need_t(e + "w2.trellis");
       if (t1.dtype != dsw::DType::EXL3 || t1.ndim != 4 || t1.shape[0] != kExperts || t1.shape[1] != kDim / 16 ||
-          t1.shape[2] != kInterPart / 16 || t1.shape[3] % 16 != 0 || t3.dtype != dsw::DType::EXL3 ||
+          t1.shape[2] != kInterPart / 16 || !dsk::exl3_valid_dim(t1.shape[3]) || t3.dtype != dsw::DType::EXL3 ||
           t3.shape[0] != t1.shape[0] || t3.shape[1] != t1.shape[1] || t3.shape[2] != t1.shape[2] ||
           t3.shape[3] != t1.shape[3] || t2.dtype != dsw::DType::EXL3 || t2.shape[0] != kExperts ||
           t2.shape[1] != kInterPart / 16 || t2.shape[2] != kDim / 16 || t2.shape[3] != t1.shape[3])
         die("dspark: %s EXL3 routed experts bad shape/bpw", e.c_str());
-      b.ex_moe_bpw = (int)(t1.shape[3] / 16);
+      b.ex_moe_bpw = dsk::exl3_bpw_from_dim(t1.shape[3]);
       b.ex_moe = {static_cast<const uint16_t*>(t1.data),
                   static_cast<const uint16_t*>(t3.data),
                   static_cast<const uint16_t*>(t2.data),
@@ -810,10 +810,16 @@ Weights weights_from(std::initializer_list<const dsw::WeightFile*> files) {
   w.main_norm = f.u16("mtp.0.main_norm.weight", kDim);
   w.norm = f.u16("mtp.2.norm.weight", kDim);
   w.embed = f.u16("embed.weight", (uint64_t)kVocab * kDim);
-  w.markov_embed = f.u16("mtp.2.markov_head.embed.weight", (uint64_t)kVocab * kMarkov);
-  const dsw::DeviceTensor& mh = f.need_t("mtp.2.markov_head.head.weight");
-  if (mh.dtype == dsw::DType::F16) w.markov_head_f16 = f.f16("mtp.2.markov_head.head.weight", (uint64_t)kVocabRank * kMarkov);
-  else w.markov_head = f.u8("mtp.2.markov_head.head.weight", (uint64_t)kVocabRank * kMarkov * 2);
+  const std::string mk1 = f.find("mtp.2.markov_head.markov_w1.weight")
+                              ? "mtp.2.markov_head.markov_w1.weight"
+                              : "mtp.2.markov_head.embed.weight";
+  const std::string mk2 = f.find("mtp.2.markov_head.markov_w2.weight")
+                              ? "mtp.2.markov_head.markov_w2.weight"
+                              : "mtp.2.markov_head.head.weight";
+  w.markov_embed = f.u16(mk1, (uint64_t)kVocab * kMarkov);
+  const dsw::DeviceTensor& mh = f.need_t(mk2);
+  if (mh.dtype == dsw::DType::F16) w.markov_head_f16 = f.f16(mk2, (uint64_t)kVocabRank * kMarkov);
+  else w.markov_head = f.u8(mk2, (uint64_t)kVocabRank * kMarkov * 2);
   const dsw::DeviceTensor& cf = f.need_t("mtp.2.confidence_head.proj.weight");
   if (cf.dtype == dsw::DType::F16) w.conf_f16 = f.f16("mtp.2.confidence_head.proj.weight", kDim + kMarkov);
   else w.conf = f.u16("mtp.2.confidence_head.proj.weight", kDim + kMarkov);
@@ -1303,7 +1309,7 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
   dsk::MoeCfg mc{};
   mc.down = 4;
   const size_t rows_bytes = (size_t)nd * kDim * 2;
-  auto ex_tb = [](const Exl3Mat& m) -> size_t { return (size_t)m.K * m.N * m.bpw / 8; };
+  auto ex_tb = [](const Exl3Mat& m) -> size_t { return (size_t)m.K * m.N * dsk::exl3_k2(m.bpw) / 16; };
   // the pass's prefetch sites (Comm::prefetch; nothing unless DSGB10_L2PF names "d:" budgets)
   auto pf_attn = [&](int site, const BlockW& w) {  // a block's attention weights, in the order it reads them
     if (w_.is_exl3) {

@@ -176,10 +176,11 @@ template <int BPW, bool TRANSPOSE_NK>
 __global__ void __launch_bounds__(256) k_exl3_reconstruct(const uint16_t* __restrict__ trellis,
                                                           __half* __restrict__ out,
                                                           int K, int N, int n_block_off, int n_blocks_total) {
-  constexpr int kPackedU16 = 16 * BPW;
-  constexpr int kPackedU32 = 8 * BPW;
+  constexpr int kK2 = exl3_k2(BPW);
+  constexpr int kPackedU16 = 8 * kK2;
+  constexpr int kPackedU32 = 4 * kK2;
   constexpr int kTileBytes = 8 * kPackedU16 * 2;  // 8 contiguous tiles
-  constexpr int kNumInt4 = kTileBytes / 16;       // 16 * BPW
+  constexpr int kNumInt4 = kTileBytes / 16;       // 8 * kK2
 
   __shared__ uint32_t s_packed[8][kPackedU32];
   __shared__ __half2 s_tile[16][8][8];  // [k_in_16][n16_tile][pair_in_16]
@@ -245,6 +246,7 @@ void launch_reconstruct_impl(const uint16_t* trellis, __half* out, int K, int N_
   dim3 block(256);
   switch (bpw) {
     case 2: k_exl3_reconstruct<2, TRANSPOSE_NK><<<grid, block, 0, st>>>(trellis, out, K, N_out, n_block_off, n_blocks_total); break;
+    case 25: k_exl3_reconstruct<25, TRANSPOSE_NK><<<grid, block, 0, st>>>(trellis, out, K, N_out, n_block_off, n_blocks_total); break;
     case 3: k_exl3_reconstruct<3, TRANSPOSE_NK><<<grid, block, 0, st>>>(trellis, out, K, N_out, n_block_off, n_blocks_total); break;
     case 4: k_exl3_reconstruct<4, TRANSPOSE_NK><<<grid, block, 0, st>>>(trellis, out, K, N_out, n_block_off, n_blocks_total); break;
     case 5: k_exl3_reconstruct<5, TRANSPOSE_NK><<<grid, block, 0, st>>>(trellis, out, K, N_out, n_block_off, n_blocks_total); break;
@@ -298,9 +300,10 @@ __global__ void __launch_bounds__(256, 4) k_gemv_exl3(const __half* __restrict__
                                                       __nv_bfloat16* __restrict__ yb,
                                                       bool add_to_y) {
   constexpr int STAGES = 4;
-  constexpr int kPackedU16 = 16 * BPW;
-  constexpr int kPackedU32 = 8 * BPW;
-  constexpr int kTileInt4 = 2 * BPW;
+  constexpr int kK2 = exl3_k2(BPW);
+  constexpr int kPackedU16 = 8 * kK2;
+  constexpr int kPackedU32 = 4 * kK2;
+  constexpr int kTileInt4 = kK2;
 
   union Smem {
     uint32_t tr[8][STAGES][kPackedU32];
@@ -451,9 +454,10 @@ __global__ void __launch_bounds__(256, 4) k_gemv_exl3_sk(const __half* __restric
                                                          float* __restrict__ part,
                                                          int* __restrict__ done) {
   constexpr int STAGES = 4;
-  constexpr int kPackedU16 = 16 * BPW;
-  constexpr int kPackedU32 = 8 * BPW;
-  constexpr int kTileInt4 = 2 * BPW;
+  constexpr int kK2 = exl3_k2(BPW);
+  constexpr int kPackedU16 = 8 * kK2;
+  constexpr int kPackedU32 = 4 * kK2;
+  constexpr int kTileInt4 = kK2;
 
   union Smem {
     uint32_t tr[8][STAGES][kPackedU32];
@@ -620,9 +624,10 @@ __global__ void __launch_bounds__(256, 4) k_gemv_exl3_grouped_sk(Exl3GroupArgs a
                                                                  bool add_to_y, float* __restrict__ part,
                                                                  int* __restrict__ done) {
   constexpr int STAGES = 4;
-  constexpr int kPackedU16 = 16 * BPW;
-  constexpr int kPackedU32 = 8 * BPW;
-  constexpr int kTileInt4 = 2 * BPW;
+  constexpr int kK2 = exl3_k2(BPW);
+  constexpr int kPackedU16 = 8 * kK2;
+  constexpr int kPackedU32 = 4 * kK2;
+  constexpr int kTileInt4 = kK2;
 
   union Smem {
     uint32_t tr[8][STAGES][kPackedU32];
@@ -808,9 +813,10 @@ __global__ void __launch_bounds__(256, 4) k_gemv_exl3_swiglu_sk(
     const __half* __restrict__ suh2, int I, int D,
     __half* __restrict__ xh_out, float* __restrict__ part, int* __restrict__ done) {
   constexpr int STAGES = 4;
-  constexpr int kPackedU16 = 16 * BPW;
-  constexpr int kPackedU32 = 8 * BPW;
-  constexpr int kTileInt4 = 2 * BPW;
+  constexpr int kK2 = exl3_k2(BPW);
+  constexpr int kPackedU16 = 8 * kK2;
+  constexpr int kPackedU32 = 4 * kK2;
+  constexpr int kTileInt4 = kK2;
 
   union Smem {
     uint32_t tr[8][STAGES][kPackedU32];
@@ -983,6 +989,7 @@ void dispatch_gemv_exl3(const __half* xh, int M, const uint16_t* trellis, const 
     dim3 grid(nb), block(256);
     switch (bpw) {
       case 2: k_gemv_exl3<2, RB><<<grid, block, 0, st>>>(xh, M, trellis, svh, N, K, ld_y, yf, yb, add_to_y); break;
+      case 25: k_gemv_exl3<25, RB><<<grid, block, 0, st>>>(xh, M, trellis, svh, N, K, ld_y, yf, yb, add_to_y); break;
       case 3: k_gemv_exl3<3, RB><<<grid, block, 0, st>>>(xh, M, trellis, svh, N, K, ld_y, yf, yb, add_to_y); break;
       case 4: k_gemv_exl3<4, RB><<<grid, block, 0, st>>>(xh, M, trellis, svh, N, K, ld_y, yf, yb, add_to_y); break;
       case 5: k_gemv_exl3<5, RB><<<grid, block, 0, st>>>(xh, M, trellis, svh, N, K, ld_y, yf, yb, add_to_y); break;
@@ -996,6 +1003,7 @@ void dispatch_gemv_exl3(const __half* xh, int M, const uint16_t* trellis, const 
     dim3 grid(nb, sk), block(256);
     switch (bpw) {
       case 2: k_gemv_exl3_sk<2, RB><<<grid, block, 0, st>>>(xh, M, trellis, svh, N, K, ld_y, yf, yb, add_to_y, sb.part, sb.done); break;
+      case 25: k_gemv_exl3_sk<25, RB><<<grid, block, 0, st>>>(xh, M, trellis, svh, N, K, ld_y, yf, yb, add_to_y, sb.part, sb.done); break;
       case 3: k_gemv_exl3_sk<3, RB><<<grid, block, 0, st>>>(xh, M, trellis, svh, N, K, ld_y, yf, yb, add_to_y, sb.part, sb.done); break;
       case 4: k_gemv_exl3_sk<4, RB><<<grid, block, 0, st>>>(xh, M, trellis, svh, N, K, ld_y, yf, yb, add_to_y, sb.part, sb.done); break;
       case 5: k_gemv_exl3_sk<5, RB><<<grid, block, 0, st>>>(xh, M, trellis, svh, N, K, ld_y, yf, yb, add_to_y, sb.part, sb.done); break;
@@ -1016,6 +1024,7 @@ void dispatch_gemv_exl3_grouped(const Exl3GroupArgs& args, const __half* xh, int
   dim3 grid(nb_tot, sk), block(256);
   switch (bpw) {
     case 2: k_gemv_exl3_grouped_sk<2, RB><<<grid, block, 0, st>>>(args, xh, G, M, N_grp, K, ld_y, add_to_y, sb.part, sb.done); break;
+    case 25: k_gemv_exl3_grouped_sk<25, RB><<<grid, block, 0, st>>>(args, xh, G, M, N_grp, K, ld_y, add_to_y, sb.part, sb.done); break;
     case 3: k_gemv_exl3_grouped_sk<3, RB><<<grid, block, 0, st>>>(args, xh, G, M, N_grp, K, ld_y, add_to_y, sb.part, sb.done); break;
     case 4: k_gemv_exl3_grouped_sk<4, RB><<<grid, block, 0, st>>>(args, xh, G, M, N_grp, K, ld_y, add_to_y, sb.part, sb.done); break;
     case 5: k_gemv_exl3_grouped_sk<5, RB><<<grid, block, 0, st>>>(args, xh, G, M, N_grp, K, ld_y, add_to_y, sb.part, sb.done); break;
@@ -1037,6 +1046,7 @@ void dispatch_gemv_exl3_swiglu(const __half* xh1, const __half* xh3, int M,
   dim3 grid(nb2, sk), block(256);
   switch (bpw) {
     case 2: k_gemv_exl3_swiglu_sk<2, RB><<<grid, block, 0, st>>>(xh1, xh3, M, w1, svh1, w3, svh3, suh2, I, D, xh_out, sb.part, sb.done); break;
+    case 25: k_gemv_exl3_swiglu_sk<25, RB><<<grid, block, 0, st>>>(xh1, xh3, M, w1, svh1, w3, svh3, suh2, I, D, xh_out, sb.part, sb.done); break;
     case 3: k_gemv_exl3_swiglu_sk<3, RB><<<grid, block, 0, st>>>(xh1, xh3, M, w1, svh1, w3, svh3, suh2, I, D, xh_out, sb.part, sb.done); break;
     case 4: k_gemv_exl3_swiglu_sk<4, RB><<<grid, block, 0, st>>>(xh1, xh3, M, w1, svh1, w3, svh3, suh2, I, D, xh_out, sb.part, sb.done); break;
     case 5: k_gemv_exl3_swiglu_sk<5, RB><<<grid, block, 0, st>>>(xh1, xh3, M, w1, svh1, w3, svh3, suh2, I, D, xh_out, sb.part, sb.done); break;
@@ -1185,9 +1195,10 @@ __global__ void __launch_bounds__(256) k_moe_exl3_pre(const __nv_bfloat16* __res
 template <int BPW, int RB>
 __global__ void __launch_bounds__(256, 4) k_moe_exl3_up(Exl3MoeWeights w, int D, int I, Exl3MoeWs ws) {
   constexpr int STAGES = 4;
-  constexpr int kPackedU16 = 16 * BPW;
-  constexpr int kPackedU32 = 8 * BPW;
-  constexpr int kTileInt4 = 2 * BPW;
+  constexpr int kK2 = exl3_k2(BPW);
+  constexpr int kPackedU16 = 8 * kK2;
+  constexpr int kPackedU32 = 4 * kK2;
+  constexpr int kTileInt4 = kK2;
 
   const int slot = blockIdx.y;
   if (slot >= *ws.nslots) return;
@@ -1359,9 +1370,10 @@ __global__ void __launch_bounds__(256, 4) k_moe_exl3_up(Exl3MoeWeights w, int D,
 template <int BPW, int RB>
 __global__ void __launch_bounds__(256, 4) k_moe_exl3_down(Exl3MoeWeights w, int D, int I, Exl3MoeWs ws) {
   constexpr int STAGES = 4;
-  constexpr int kPackedU16 = 16 * BPW;
-  constexpr int kPackedU32 = 8 * BPW;
-  constexpr int kTileInt4 = 2 * BPW;
+  constexpr int kK2 = exl3_k2(BPW);
+  constexpr int kPackedU16 = 8 * kK2;
+  constexpr int kPackedU32 = 4 * kK2;
+  constexpr int kTileInt4 = kK2;
 
   const int slot = blockIdx.y;
   if (slot >= *ws.nslots) return;
@@ -1531,12 +1543,13 @@ __global__ void __launch_bounds__(256) k_gemm_exl3_tc5(const __half* __restrict_
   constexpr int SB = 8 * BN * 16;                  // 16 KiB (BN=128) or 32 KiB (BN=256)
   constexpr int kNHalves = BN / 128;               // 1 or 2
   constexpr int kN16 = BN / 16;                    // 8 or 16
-  constexpr int kPackedU16 = 16 * BPW;
-  constexpr int kPackedU32 = 8 * BPW;
-  constexpr int kSubInt4 = 2 * kN16 * BPW;         // int4 loads per ks (16*BPW or 32*BPW)
+  constexpr int kK2 = exl3_k2(BPW);
+  constexpr int kPackedU16 = 8 * kK2;
+  constexpr int kPackedU32 = 4 * kK2;
+  constexpr int kSubInt4 = kN16 * kK2;             // int4 loads per ks (8*kK2 or 16*kK2)
   constexpr int kTrStrideB = kN16 * kPackedU32 * 4;
-  constexpr int STr = 4 * kTrStrideB;              // 1024*BPW (BN=128) or 2048*BPW (BN=256)
-  constexpr int STG = SA + SB + STr;               // exact multiple of 1024 B!
+  constexpr int STr = 4 * kTrStrideB;              // 512*kK2 (BN=128) or 1024*kK2 (BN=256)
+  constexpr int STG = (SA + SB + STr + 1023) & ~1023;  // 1024B-aligned for SWIZZLE_128B
   constexpr uint32_t kTmemCols = BN;
   constexpr int A_IT = 1024 / 256;                 // 4
 
@@ -1965,7 +1978,8 @@ void dispatch_gemm_exl3_tc5(const __half* xh, const uint16_t* trellis, int M, in
   const int mt = (M + 127) / 128;
   // Use BN=256 when N is a multiple of 256 and grid >= 20 CTAs (cuts A reads in half; saturates all 20 SMs!)
   if (N % 256 == 0 && (N / 256) * mt >= 20) {
-    constexpr size_t kSmem = (size_t)3 * (16384 + 32768 + 2048 * BPW);
+    constexpr size_t kStg = (16384 + 32768 + 1024 * exl3_k2(BPW) + 1023) & ~size_t(1023);
+    constexpr size_t kSmem = (size_t)3 * kStg;
     static bool attr = false;
     if (!attr) {
       CUDA_CHECK(cudaFuncSetAttribute(k_gemm_exl3_tc5<BPW, 256, 3, 4>,
@@ -1975,7 +1989,8 @@ void dispatch_gemm_exl3_tc5(const __half* xh, const uint16_t* trellis, int M, in
     k_gemm_exl3_tc5<BPW, 256, 3, 4><<<dim3((N / 256) * mt), dim3(256), kSmem, st>>>(
         xh, trellis, M, N, K, svh, yf, yb, ldy);
   } else {
-    constexpr size_t kSmem = (size_t)3 * (16384 + 16384 + 1024 * BPW);
+    constexpr size_t kStg = (16384 + 16384 + 512 * exl3_k2(BPW) + 1023) & ~size_t(1023);
+    constexpr size_t kSmem = (size_t)3 * kStg;
     static bool attr = false;
     if (!attr) {
       CUDA_CHECK(cudaFuncSetAttribute(k_gemm_exl3_tc5<BPW, 128, 3, 8>,
@@ -2172,9 +2187,10 @@ __global__ void __launch_bounds__(256, (MR == 4 ? 3 : 4)) k_moe_exl3_pf_gemm_mma
     int N, int K, int cb_start, int ncb_sub, int gcb, Exl3MoePfWs ws) {
   static_assert(MR == 1 || MR == 2 || MR == 4, "MR must be 1, 2, or 4");
   constexpr int STAGES = 3;
-  constexpr int kPackedU16 = 16 * BPW;
-  constexpr int kPackedU32 = 8 * BPW;
-  constexpr int kSubInt4 = 16 * BPW;
+  constexpr int kK2 = exl3_k2(BPW);
+  constexpr int kPackedU16 = 8 * kK2;
+  constexpr int kPackedU32 = 4 * kK2;
+  constexpr int kSubInt4 = 8 * kK2;
   constexpr int kSTr = 4 * 8 * kPackedU32;
   constexpr int kM = MR * 16;                 // 16 (MR=1), 32 (MR=2), or 64 (MR=4)
   constexpr int kSX = kM * 128;               // 2 KiB, 4 KiB, or 8 KiB
@@ -2687,16 +2703,19 @@ void moe_exl3(const __nv_bfloat16* x, int M, const int* idx, const float* wts,
   k_moe_exl3_pre<<<dim3((D / 128 + 7) / 8, max_slots), 256, 0, st>>>(x, w.suh1, w.suh3, D, ws);
   if (M == 1) {
     if (bpw == 2) launch_moe_exl3_body<2, 1>(w, 1, D, I, max_slots, ws, st);
+    else if (bpw == 25) launch_moe_exl3_body<25, 1>(w, 1, D, I, max_slots, ws, st);
     else if (bpw == 3) launch_moe_exl3_body<3, 1>(w, 1, D, I, max_slots, ws, st);
     else if (bpw == 4) launch_moe_exl3_body<4, 1>(w, 1, D, I, max_slots, ws, st);
     else { fprintf(stderr, "moe_exl3: unsupported bpw=%d\n", bpw); abort(); }
   } else if (M <= kLowRows) {
     if (bpw == 2) launch_moe_exl3_body<2, kLowRows>(w, M, D, I, max_slots, ws, st);
+    else if (bpw == 25) launch_moe_exl3_body<25, kLowRows>(w, M, D, I, max_slots, ws, st);
     else if (bpw == 3) launch_moe_exl3_body<3, kLowRows>(w, M, D, I, max_slots, ws, st);
     else if (bpw == 4) launch_moe_exl3_body<4, kLowRows>(w, M, D, I, max_slots, ws, st);
     else { fprintf(stderr, "moe_exl3: unsupported bpw=%d\n", bpw); abort(); }
   } else {
     if (bpw == 2) launch_moe_exl3_body<2, kMaxRows>(w, M, D, I, max_slots, ws, st);
+    else if (bpw == 25) launch_moe_exl3_body<25, kMaxRows>(w, M, D, I, max_slots, ws, st);
     else if (bpw == 3) launch_moe_exl3_body<3, kMaxRows>(w, M, D, I, max_slots, ws, st);
     else if (bpw == 4) launch_moe_exl3_body<4, kMaxRows>(w, M, D, I, max_slots, ws, st);
     else { fprintf(stderr, "moe_exl3: unsupported bpw=%d\n", bpw); abort(); }
@@ -2736,6 +2755,7 @@ void gemm_exl3_p(const __nv_bfloat16* x, int M, const uint16_t* trellis, const _
     exl3_had128(x, suh, xh, M, K, st, ld_x);
     switch (bpw) {
       case 2: dispatch_gemm_exl3_tc5<2>(xh, trellis, M, N, K, svh, yf, yb, ldy, st); break;
+      case 25: dispatch_gemm_exl3_tc5<25>(xh, trellis, M, N, K, svh, yf, yb, ldy, st); break;
       case 3: dispatch_gemm_exl3_tc5<3>(xh, trellis, M, N, K, svh, yf, yb, ldy, st); break;
       case 4: dispatch_gemm_exl3_tc5<4>(xh, trellis, M, N, K, svh, yf, yb, ldy, st); break;
       case 5: dispatch_gemm_exl3_tc5<5>(xh, trellis, M, N, K, svh, yf, yb, ldy, st); break;
@@ -2849,6 +2869,7 @@ void moe_exl3_prefill(const __nv_bfloat16* x, int M, const int* idx, const float
   }
   if (cfg.phases & (4 | 8)) {
     if (bpw == 2) launch_moe_exl3_pf_impl<2>(x, w, P, E, D, I, ws, cfg, st);
+    else if (bpw == 25) launch_moe_exl3_pf_impl<25>(x, w, P, E, D, I, ws, cfg, st);
     else if (bpw == 3) launch_moe_exl3_pf_impl<3>(x, w, P, E, D, I, ws, cfg, st);
     else if (bpw == 4) launch_moe_exl3_pf_impl<4>(x, w, P, E, D, I, ws, cfg, st);
     else { fprintf(stderr, "moe_exl3_prefill: unsupported bpw=%d\n", bpw); abort(); }

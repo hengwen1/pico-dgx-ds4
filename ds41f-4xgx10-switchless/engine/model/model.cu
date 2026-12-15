@@ -408,9 +408,9 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
   auto need_exl3 = [&](const std::string& base, int N, int K) -> Exl3Mat {
     const dsw::DeviceTensor& tr = wf[base + ".trellis"];
     if (tr.dtype != DType::EXL3 || tr.ndim != 3 || tr.shape[0] != K / 16 || tr.shape[1] != N / 16 ||
-        tr.shape[2] % 16 != 0)
+        !dsk::exl3_valid_dim(tr.shape[2]))
       die("weights: %s.trellis bad shape/dtype (%s ndim=%d)", base.c_str(), dsw::dtype_name(tr.dtype), tr.ndim);
-    const int bpw = (int)(tr.shape[2] / 16);
+    const int bpw = dsk::exl3_bpw_from_dim(tr.shape[2]);
     const __half* suh = reinterpret_cast<const __half*>(need(base + ".suh", DType::F16, {K}));
     const __half* svh = reinterpret_cast<const __half*>(need(base + ".svh", DType::F16, {N}));
     return Exl3Mat{static_cast<const uint16_t*>(tr.data), suh, svh, N, K, bpw};
@@ -456,12 +456,12 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       {
         const dsw::DeviceTensor& tr = wf[p + "attn.wo_a.trellis"];
         if (tr.dtype != DType::EXL3 || tr.ndim != 4 || tr.shape[0] != kOGroups || tr.shape[1] != kWoaK / 16 ||
-            tr.shape[2] != kOGroupRows / 16 || tr.shape[3] % 16 != 0)
+            tr.shape[2] != kOGroupRows / 16 || !dsk::exl3_valid_dim(tr.shape[3]))
           die("weights: %sattn.wo_a.trellis bad shape/dtype", p.c_str());
-        const int bpw = (int)(tr.shape[3] / 16);
+        const int bpw = dsk::exl3_bpw_from_dim(tr.shape[3]);
         const __half* suh = reinterpret_cast<const __half*>(need(p + "attn.wo_a.suh", DType::F16, {kOGroups, kWoaK}));
         const __half* svh = reinterpret_cast<const __half*>(need(p + "attn.wo_a.svh", DType::F16, {kOGroups, kOGroupRows}));
-        const size_t tr_step = (size_t)(kWoaK / 16) * (kOGroupRows / 16) * (16 * bpw);
+        const size_t tr_step = (size_t)(kWoaK / 16) * (kOGroupRows / 16) * dsk::exl3_packed_u16(bpw);
         for (int g = 0; g < kOGroups; ++g)
           w.ex_woa[g] = {static_cast<const uint16_t*>(tr.data) + (size_t)g * tr_step, suh + (size_t)g * kWoaK,
                          svh + (size_t)g * kOGroupRows, kOGroupRows, kWoaK, bpw};
@@ -481,28 +481,40 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     w.sink = reinterpret_cast<const float*>(need(p + "attn.attn_sink", DType::F32, {kHeads}));
     if (kv_src(L)) {
       const std::string c = p + "attn.compressor.";
-      if (is_exl3) {
+      auto load_bf16_or_f16 = [&](const std::string& name, int64_t r, int64_t cols) -> const bf16* {
+        const dsw::DeviceTensor& t = wf[name];
+        if (t.dtype == DType::F16) {
+          uint8_t* raw = need(name, DType::F16, {r, cols});
+          const size_t n = (size_t)r * cols;
+          grow(n * 2);
+          dsk::f16_to_bf16(reinterpret_cast<const __half*>(raw), reinterpret_cast<bf16*>(scratch), n, st);
+          CUDA_CHECK(cudaMemcpyAsync(raw, scratch, n * 2, cudaMemcpyDeviceToDevice, st));
+          return reinterpret_cast<const bf16*>(raw);
+        }
+        return reinterpret_cast<const bf16*>(need(name, DType::BF16, {r, cols}));
+      };
+      if (is_exl3 && wf.find(c + "wkv.trellis") != nullptr) {
         w.ex_ckv = need_exl3(c + "wkv", kCompPart, kDim);
         if (ratio_of(L) > 1) w.ex_cgate = need_exl3(c + "wgate", kCompPart, kDim);
-        w.c_norm = reinterpret_cast<const bf16*>(need(c + "norm.weight", DType::BF16, {kHead}));
-        const Exl3Mat wk = need_exl3(p + "attn.indexer.wk", kIdxDim, kHead);
-        bf16* wk_bf = dalloc<bf16>((size_t)kIdxDim * kHead);
-        dsk::exl3_dequant_bf16(wk.trellis, wk.suh, wk.svh, kIdxDim, kHead, wk.bpw, wk_bf, st);
-        w.c_wk = wk_bf;
-        w.c_knorm = reinterpret_cast<const bf16*>(need(p + "attn.indexer.k_norm.weight", DType::BF16, {kIdxDim}));
       } else {
         // version 1 holds the whole compressor on every rank; this rank projects rows [kCompPart*r, +kCompPart)
         const dsw::DeviceTensor& t = wf[c + "wkv.weight"];
         const int64_t rows = t.shape[0];
         if (rows != kHead && rows != kCompPart) die("weights: %swkv.weight has %lld rows", c.c_str(), (long long)rows);
         const size_t off = rows == kHead ? (size_t)kCompPart * rank * kDim : 0;
-        w.c_wkv = reinterpret_cast<const bf16*>(need(c + "wkv.weight", DType::BF16, {rows, kDim})) + off;
-        if (ratio_of(L) > 1)
-          w.c_wgate = reinterpret_cast<const bf16*>(need(c + "wgate.weight", DType::BF16, {rows, kDim})) + off;
-        w.c_norm = reinterpret_cast<const bf16*>(need(c + "norm.weight", DType::BF16, {kHead}));
-        w.c_wk = reinterpret_cast<const bf16*>(need(p + "attn.indexer.wk.weight", DType::BF16, {kIdxDim, kHead}));
-        w.c_knorm = reinterpret_cast<const bf16*>(need(p + "attn.indexer.k_norm.weight", DType::BF16, {kIdxDim}));
+        w.c_wkv = load_bf16_or_f16(c + "wkv.weight", rows, kDim) + off;
+        if (ratio_of(L) > 1) w.c_wgate = load_bf16_or_f16(c + "wgate.weight", rows, kDim) + off;
       }
+      w.c_norm = reinterpret_cast<const bf16*>(need(c + "norm.weight", DType::BF16, {kHead}));
+      if (is_exl3 && wf.find(p + "attn.indexer.wk.trellis") != nullptr) {
+        const Exl3Mat wk = need_exl3(p + "attn.indexer.wk", kIdxDim, kHead);
+        bf16* wk_bf = dalloc<bf16>((size_t)kIdxDim * kHead);
+        dsk::exl3_dequant_bf16(wk.trellis, wk.suh, wk.svh, kIdxDim, kHead, wk.bpw, wk_bf, st);
+        w.c_wk = wk_bf;
+      } else {
+        w.c_wk = load_bf16_or_f16(p + "attn.indexer.wk.weight", kIdxDim, kHead);
+      }
+      w.c_knorm = reinterpret_cast<const bf16*>(need(p + "attn.indexer.k_norm.weight", DType::BF16, {kIdxDim}));
     }
     if (idx_src(L)) {
       if (is_exl3) {
@@ -541,7 +553,14 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
         tile8(p + "ffn.gate.weight", g, kGatePart, kDim * 2, Layout::L2);
         comm::allgather(ch, g, w.gate, part_bytes, st);
       }
-      w.gate_bias = reinterpret_cast<const float*>(need(p + "ffn.gate.bias", DType::F32, {kExperts}));
+      if (wf[p + "ffn.gate.bias"].dtype == DType::F16) {
+        const __half* gb16 = reinterpret_cast<const __half*>(need(p + "ffn.gate.bias", DType::F16, {kExperts}));
+        float* gb32 = dalloc<float>(kExperts);
+        dsk::f16_to_f32(gb16, gb32, kExperts, st);
+        w.gate_bias = gb32;
+      } else {
+        w.gate_bias = reinterpret_cast<const float*>(need(p + "ffn.gate.bias", DType::F32, {kExperts}));
+      }
       if (const dsw::DeviceTensor* vl = wf.find(p + "ffn.gate.bias_vl"))  // vision (prefill of image spans only)
         if (vl->dtype == DType::F32 && vl->ndim == 1 && vl->shape[0] == kExperts)
           w.gate_bias_vl = reinterpret_cast<const float*>(vl->data);
@@ -552,12 +571,12 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       const dsw::DeviceTensor& t3 = wf[e + "w3.trellis"];
       const dsw::DeviceTensor& t2 = wf[e + "w2.trellis"];
       if (t1.dtype != DType::EXL3 || t1.ndim != 4 || t1.shape[0] != kExperts || t1.shape[1] != kDim / 16 ||
-          t1.shape[2] != kInterPart / 16 || t1.shape[3] % 16 != 0 || t3.dtype != DType::EXL3 || t3.ndim != 4 ||
+          t1.shape[2] != kInterPart / 16 || !dsk::exl3_valid_dim(t1.shape[3]) || t3.dtype != DType::EXL3 || t3.ndim != 4 ||
           t3.shape[0] != t1.shape[0] || t3.shape[1] != t1.shape[1] || t3.shape[2] != t1.shape[2] ||
           t3.shape[3] != t1.shape[3] || t2.dtype != DType::EXL3 || t2.ndim != 4 || t2.shape[0] != kExperts ||
           t2.shape[1] != kInterPart / 16 || t2.shape[2] != kDim / 16 || t2.shape[3] != t1.shape[3])
         die("weights: %s EXL3 routed experts bad shape/bpw", e.c_str());
-      w.ex_moe_bpw = (int)(t1.shape[3] / 16);
+      w.ex_moe_bpw = dsk::exl3_bpw_from_dim(t1.shape[3]);
       w.ex_moe.w1 = static_cast<const uint16_t*>(t1.data);
       w.ex_moe.w3 = static_cast<const uint16_t*>(t3.data);
       w.ex_moe.w2 = static_cast<const uint16_t*>(t2.data);
@@ -625,8 +644,16 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       w.hc_scale[h] = reinterpret_cast<const float*>(need(n + "scale", DType::F32, {3}));
     }
     if (engram_layer(L)) {
-      if (is_exl3) {
+      if (is_exl3 && wf.find(p + "engram.wkv.trellis") != nullptr) {
         w.ex_ewkv = need_exl3(p + "engram.wkv", kEngramN, kEngramK);
+      } else if (wf[p + "engram.wkv.weight"].dtype == DType::F16) {
+        // 1214 EXL3 checkpoint keeps engram.wkv in unquantized F16: convert to BF16 and L2-tile in place.
+        uint8_t* ew = need(p + "engram.wkv.weight", DType::F16, {kEngramN, kEngramK});
+        const size_t n = (size_t)kEngramN * kEngramK;
+        grow(n * 2);
+        dsk::f16_to_bf16(reinterpret_cast<const __half*>(ew), reinterpret_cast<bf16*>(scratch), n, st);
+        dsk::tile_fp8(scratch, ew, kEngramN, kEngramK * 2, st);
+        w.e_wkv_bf16 = ew;
       } else {
         uint8_t* ew = need(p + "engram.wkv.weight", DType::F8_E4M3, {kEngramN, kEngramK});
         w.e_skv = need(p + "engram.wkv.scale", DType::F8_E8M0, {kEngramN / 32, kEngramK / 32});
@@ -773,7 +800,7 @@ void Model::Impl::engram_apply(int L, int R) {
   ops::wait_seq(&e_done[e], &in_d->e_wait[e], st);
   comm::allgather(ch, e_send[e], e_gath, engram_seg(R), st);
   ops::engram_pack(e_gath, e_off[e], R, e_xq, e_xs, st);
-  if (is_exl3) {
+  if (w.ex_ewkv.trellis) {
     dsk::fp8_to_bf16(e_xq, e_xs, R, kEngramK, ex_engram_x, st);
     if (R > kDecodeRows)
       dsk::gemm_exl3_p(ex_engram_x, R, w.ex_ewkv.trellis, w.ex_ewkv.suh, w.ex_ewkv.svh, kEngramN, kEngramK,
@@ -781,6 +808,12 @@ void Model::Impl::engram_apply(int L, int R) {
     else
       dsk::gemv_exl3(ex_engram_x, R, w.ex_ewkv.trellis, w.ex_ewkv.suh, w.ex_ewkv.svh, kEngramN, kEngramK,
                      w.ex_ewkv.bpw, nullptr, e_kv, ex_xh, st);
+  } else if (w.e_wkv_bf16) {
+    dsk::fp8_to_bf16(e_xq, e_xs, R, kEngramK, ex_engram_x, st);
+    if (R > kDecodeRows)
+      dsk::gemm_bf16_p(ex_engram_x, R, w.e_wkv_bf16, kEngramN, kEngramK, nullptr, st, e_kv);
+    else
+      dsk::gemv_bf16(ex_engram_x, R, w.e_wkv_bf16, kEngramN, kEngramK, nullptr, e_kv, dsk::GemvCfg{2, 1, 8}, false, st);
   } else {
   const int eg = R > kDecodeRows ? ((wide_exact() & 16) ? kDecodeRows : 0) : R > dsk::kLowRows && (r16_exact() & 16) ? dsk::kLowRows : 0;
   if (eg && R > kDecodeRows && (wide_exact() & 64)) {  // exact wide: the decode GEMV's sums, one read of the weights
@@ -900,7 +933,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   if (dumps) dump(sink, L, "attn_in", pos0, R, y, kDim * 2);
   if (ncomp) {  // this rank's kCompPart rows of the compressor's wkv (and wgate)
-    if (is_exl3) {
+    if (w.ex_ckv.trellis) {
       if (wide) {
         dsk::gemm_exl3_p(y, R, w.ex_ckv.trellis, w.ex_ckv.suh, w.ex_ckv.svh, kCompPart, kDim, w.ex_ckv.bpw, pck,
                          nullptr, ex_gemm_ws, st);
@@ -1097,7 +1130,7 @@ void Model::Impl::l2pf(int win, int L, int R) {
   const LayerW& w = lw[L];
   dsk::L2pfTarget t[dsk::kL2pfTargets]{};
   if (is_exl3) {
-    auto tb = [](int N, int K, int bpw) -> size_t { return (size_t)K * N * bpw / 8; };
+    auto tb = [](int N, int K, int bpw) -> size_t { return (size_t)K * N * dsk::exl3_k2(bpw) / 16; };
     t[dsk::kL2pfWqa] = {{w.ex_wqa.trellis, w.ex_wkv.trellis},
                         {tb(kQaPart, kDim, w.ex_wqa.bpw), tb(kKvPart, kDim, w.ex_wkv.bpw)}};
     t[dsk::kL2pfWqb] = {{w.ex_wqb.trellis, idx_src(L) ? w.ex_ix_wqb.trellis : nullptr},

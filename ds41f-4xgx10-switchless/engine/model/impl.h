@@ -75,6 +75,7 @@ struct LayerW {
   const float *hc_base[2] = {}, *hc_scale[2] = {};
   // Engram
   const uint8_t *e_wkv = nullptr, *e_skv = nullptr;
+  const uint8_t* e_wkv_bf16 = nullptr;  // unquantized BF16 L2-tiled engram.wkv (1214 EXL3 checkpoint)
   float* e_w = nullptr;  // q_weight * k_weight [4][5120]
   // prefill only (prefill.cu): bf16 weights in the GEMMs' tiled layout, made on the first prefill
   uint8_t *p_ckv = nullptr, *p_cgate = nullptr, *p_wproj = nullptr;

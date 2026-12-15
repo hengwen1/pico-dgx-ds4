@@ -1606,9 +1606,10 @@ void gemm_fp8_swiglu_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_
   gemm_fp8_any(xq, xs, M, segs, 2, K, kEpiSwiglu, hq, hs, N, st);
 }
 
-void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* y, cudaStream_t st) {
+void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* y, cudaStream_t st,
+                 __nv_bfloat16* yb) {
   if (M < 1 || K % 64 || N % 32) die("gemm_bf16_p: M=%d N=%d K=%d", M, N, K);
-  G16Args a{x, K, M, K, W, nullptr, N, N, y, nullptr, nullptr, nullptr};
+  G16Args a{x, K, M, K, W, nullptr, N, N, y, yb, nullptr, nullptr};
 #ifdef DSGB10_SM110
   if (use_tc5() && N % 64 == 0) {
     if (!g_tune.small && N % 128 == 0 && (N / 128) * ((M + 127) / 128) >= 40)

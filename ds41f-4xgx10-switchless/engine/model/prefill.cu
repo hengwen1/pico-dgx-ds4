@@ -182,9 +182,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   if (is_exl3) {
     auto gather_cols = [&](const Exl3Mat& src, Exl3Mat& dst) {
       const int k_tiles = src.K / 16, n_part_tiles = src.N / 16, n_full = src.N * kRanks;
-      const size_t part_rb = (size_t)n_part_tiles * 16 * src.bpw * 2;
+      const size_t pu16 = dsk::exl3_packed_u16(src.bpw);
+      const size_t part_rb = (size_t)n_part_tiles * pu16 * 2;
       const size_t full_rb = (size_t)kRanks * part_rb;
-      uint16_t* dst_tr = dalloc<uint16_t>((size_t)k_tiles * n_part_tiles * kRanks * 16 * src.bpw);
+      uint16_t* dst_tr = dalloc<uint16_t>((size_t)k_tiles * n_part_tiles * kRanks * pu16);
       __half* dst_svh = dalloc<__half>((size_t)n_full);
       comm::allgather(ch, src.trellis, tmp, (size_t)k_tiles * part_rb, st);
       for (int r = 0; r < kRanks; ++r)
@@ -195,7 +196,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       dst = Exl3Mat{dst_tr, src.suh, dst_svh, n_full, src.K, src.bpw};
     };
     auto gather_ranks = [&](const Exl3Mat& src, Exl3Mat (&dst)[kRanks], bool gather_suh) {
-      const size_t tr_elems = (size_t)(src.K / 16) * (src.N / 16) * 16 * src.bpw;
+      const size_t tr_elems = (size_t)(src.K / 16) * (src.N / 16) * dsk::exl3_packed_u16(src.bpw);
       uint16_t* all_tr = dalloc<uint16_t>((size_t)kRanks * tr_elems);
       comm::allgather(ch, src.trellis, all_tr, tr_elems * 2, st);
       if (gather_suh) {
@@ -217,10 +218,29 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
       gather_cols(w.ex_wkv, g.ex_wkv);
       gather_ranks(w.ex_wob, g.ex_wob, true);
       if (kv_src(L)) {
-        gather_cols(w.ex_ckv, g.ex_ckv);
-        if (w.ex_cgate.trellis) gather_cols(w.ex_cgate, g.ex_cgate);
+        if (w.ex_ckv.trellis) {
+          gather_cols(w.ex_ckv, g.ex_ckv);
+          if (w.ex_cgate.trellis) gather_cols(w.ex_cgate, g.ex_cgate);
+        } else {
+          g.ckv = dalloc<uint8_t>((size_t)kHead * kDim * 2);
+          comm::allgather(ch, w.c_wkv, tmp, (size_t)kCompPart * kDim * 2, st);
+          dsk::tile_fp8(tmp, g.ckv, kHead, kDim * 2, st);
+          if (w.c_wgate) {
+            g.cgate = dalloc<uint8_t>((size_t)kHead * kDim * 2);
+            comm::allgather(ch, w.c_wgate, tmp, (size_t)kCompPart * kDim * 2, st);
+            dsk::tile_fp8(tmp, g.cgate, kHead, kDim * 2, st);
+          }
+        }
       }
-      if (engram_layer(L) && store) gather_ranks(w.ex_ewkv, g.ex_ewkv, false);
+      if (engram_layer(L) && store) {
+        if (w.ex_ewkv.trellis) {
+          gather_ranks(w.ex_ewkv, g.ex_ewkv, false);
+        } else if (w.e_wkv_bf16) {
+          const size_t ewb_bf = (size_t)kEngramN * kEngramK * 2;
+          g.ewkv = dalloc<uint8_t>(kRanks * ewb_bf);
+          comm::allgather(ch, w.e_wkv_bf16, g.ewkv, ewb_bf, st);
+        }
+      }
     }
   } else {
     for (int L = 0; L < kLayers; ++L) {
@@ -388,11 +408,17 @@ void Model::Impl::engram_apply_p(int L, int M, int set) {
   const int n = p.n;
   if (n == 0) return;
   ops::engram_pack(p.e_gath, p.e_off[set][e] + (size_t)p.r0 * kEngramCols, n, p.e_xq, p.e_xs, st);
-  if (is_exl3) {
+  if (w.ex_ewkv.trellis) {
     dsk::fp8_to_bf16(p.e_xq, p.e_xs, n, kEngramK, p.ex_engram_x, st);
     for (int r = 0; r < kRanks; ++r)
       dsk::gemm_exl3_p(p.ex_engram_x, n, g.ex_ewkv[r].trellis, g.ex_ewkv[r].suh, g.ex_ewkv[r].svh, kEngramN, kEngramK,
                        g.ex_ewkv[r].bpw, nullptr, p.e_kv + (size_t)r * p.Q * kEngramN, p.moe_ws, st);
+  } else if (w.e_wkv_bf16) {
+    dsk::fp8_to_bf16(p.e_xq, p.e_xs, n, kEngramK, p.ex_engram_x, st);
+    const size_t wb_bf = (size_t)kEngramN * kEngramK * 2;
+    for (int r = 0; r < kRanks; ++r)
+      dsk::gemm_bf16_p(p.ex_engram_x, n, g.ewkv + r * wb_bf, kEngramN, kEngramK, nullptr, st,
+                       p.e_kv + (size_t)r * p.Q * kEngramN);
   } else {
     const size_t wb = (size_t)kEngramN * kEngramK, sb = (size_t)kEngramN / 32 * (kEngramK / 32);
     dsk::Fp8Seg seg[kRanks];
@@ -529,12 +555,18 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       dsk::gemm_exl3_p(p.y, n, g.ex_wkv.trellis, g.ex_wkv.suh, g.ex_wkv.svh, kHead, kDim, g.ex_wkv.bpw, nullptr,
                        p.kvx + (size_t)r0 * kHead, p.moe_ws, st);
       if (ncomp) {
-        dsk::gemm_exl3_p(p.y, n, g.ex_ckv.trellis, g.ex_ckv.suh, g.ex_ckv.svh, kHead, kDim, g.ex_ckv.bpw,
-                         p.ckvf + (size_t)r0 * kHead, nullptr, p.moe_ws, st);
-        if (ncomp > 1)
-          dsk::gemm_exl3_p(p.y, n, g.ex_cgate.trellis, g.ex_cgate.suh, g.ex_cgate.svh, kHead, kDim, g.ex_cgate.bpw,
-                           p.cscf + (size_t)r0 * kHead, nullptr, p.moe_ws, st);
-        else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);
+        if (g.ex_ckv.trellis) {
+          dsk::gemm_exl3_p(p.y, n, g.ex_ckv.trellis, g.ex_ckv.suh, g.ex_ckv.svh, kHead, kDim, g.ex_ckv.bpw,
+                           p.ckvf + (size_t)r0 * kHead, nullptr, p.moe_ws, st);
+          if (ncomp > 1)
+            dsk::gemm_exl3_p(p.y, n, g.ex_cgate.trellis, g.ex_cgate.suh, g.ex_cgate.svh, kHead, kDim, g.ex_cgate.bpw,
+                             p.cscf + (size_t)r0 * kHead, nullptr, p.moe_ws, st);
+          else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);
+        } else {
+          dsk::gemm_bf16_p(p.y, n, g.ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
+          if (ncomp > 1) dsk::gemm_bf16_p(p.y, n, g.cgate, kHead, kDim, p.cscf + (size_t)r0 * kHead, st);
+          else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);
+        }
       }
     } else {
       const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
@@ -775,7 +807,7 @@ void Model::Impl::ced_project(int M) {
   constexpr int L = 20;
   const LayerW& w = lw[L];
   if (p.n > 0) {
-    if (is_exl3)
+    if (p.pl[L].ex_ckv.trellis)
       dsk::gemm_exl3_p(p.y, p.n, p.pl[L].ex_ckv.trellis, p.pl[L].ex_ckv.suh, p.pl[L].ex_ckv.svh, kHead, kDim,
                        p.pl[L].ex_ckv.bpw, p.ckvf + (size_t)p.r0 * kHead, nullptr, p.moe_ws, st);
     else

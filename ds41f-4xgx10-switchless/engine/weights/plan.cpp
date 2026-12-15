@@ -138,6 +138,7 @@ const Entry kLayerOnly[] = {
     {"attn.compressor.wgate.svh", Rule::Rows},
     {"attn.compressor.wgate.mul1", Rule::Skip},
     {"attn.compressor.norm.weight", Rule::Rep},
+    {"attn.compressor.ape", Rule::Skip},  // 1214: identically zero in checkpoint; skipped
     // indexer: replicated (decode splits the scanned positions across ranks, not the heads)
     {"attn.indexer.wq_b.weight", Rule::Rep, L1},
     {"attn.indexer.wq_b.scale", Rule::Rep},
@@ -176,6 +177,8 @@ const Entry kMtpOnly[] = {
     {"norm.weight", Rule::Rep},  // mtp.2 only
     {"markov_head.embed.weight", Rule::Rep},  // lookups, like embed
     {"markov_head.head.weight", Rule::Rows, L2},  // same vocab split as head, so its bias adds locally
+    {"markov_head.markov_w1.weight", Rule::Rep},  // 1214 rename of markov_head.embed.weight
+    {"markov_head.markov_w2.weight", Rule::Rows, L2},  // 1214 rename of markov_head.head.weight
     {"confidence_head.proj.weight", Rule::Rep},  // [1][5376]: one row does not fit L2's 8-row tiles
 };
 

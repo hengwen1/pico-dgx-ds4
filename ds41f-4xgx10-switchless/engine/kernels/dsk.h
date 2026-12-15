@@ -303,8 +303,9 @@ void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16
 // fused: hq [M][N] e4m3, hs [M][N/32] ue8m0, ready for w2's gemm_fp8_p.
 void gemm_fp8_swiglu_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w1, const uint8_t* s1,
                        const uint8_t* w3, const uint8_t* s3, int N, int K, uint8_t* hq, uint8_t* hs, cudaStream_t st);
-// bf16 x bf16 GEMM, fp32 out: y [M][N] = x W^T, W in the bf16 GEMV layout (N a multiple of 32).
-void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* y, cudaStream_t st);
+// bf16 x bf16 GEMM, fp32 and/or bf16 out: y [M][N] = x W^T, W in the bf16 GEMV layout (N a multiple of 32).
+void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* y, cudaStream_t st,
+                 __nv_bfloat16* yb = nullptr);
 // The same on plain row-major bf16 weights (attn::gemv_bf16's contract, e.g. the compressor's wkv /
 // wgate): rows n < N0 from W0 [N0][K] into y0 [M][N0], the rest from W1 into y1 [M][N - N0]; fp32 sums
 // per pipeline stage as gemm_bf16_p; round_bf16 rounds the outputs to bf16 values. N0, N multiples of 64.
@@ -415,6 +416,22 @@ void l2pf_tune_tick();  // every 8th call polls (a decode step's launch, on ever
 bool l2pf_tuned();
 
 // ---- EXL3 (ExLlamaV3 mul1 trellis) kernels (exl3.cu) ----------------------------------------------
+// Bitrate encoding: integer bpw in {2..8}, or 25 for 2.5 bpw (K2 = 2*bpw = 5, 40 uint16 / tile).
+#ifdef __CUDACC__
+#define DSK_HD __host__ __device__
+#else
+#define DSK_HD
+#endif
+DSK_HD inline constexpr int exl3_k2(int bpw) { return bpw == 25 ? 5 : 2 * bpw; }
+DSK_HD inline constexpr int exl3_packed_u16(int bpw) { return 8 * exl3_k2(bpw); }
+DSK_HD inline constexpr bool exl3_valid_dim(uint64_t last_dim) {
+  return (last_dim == 40) || (last_dim >= 32 && last_dim <= 128 && last_dim % 16 == 0);
+}
+DSK_HD inline constexpr int exl3_bpw_from_dim(uint64_t last_dim) {
+  return last_dim == 40 ? 25 : (int)(last_dim / 16);
+}
+#undef DSK_HD
+
 // 128-point normalized Walsh-Hadamard transform: bf16 x [M][K] (row stride ld_x or K) * fp16 suh [K] -> fp16 xh [M][K].
 void exl3_had128(const __nv_bfloat16* x, const __half* suh, __half* xh, int M, int K, cudaStream_t st, int ld_x = 0);
 

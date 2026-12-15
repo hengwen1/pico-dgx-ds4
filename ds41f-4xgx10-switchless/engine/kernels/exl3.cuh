@@ -97,6 +97,27 @@ __device__ __forceinline__ void dq8_mul1(const uint32_t* ptr, int lane, __half2 
     frag0[1] = decode_mul1_2(w2, w3);
     frag1[0] = decode_mul1_2(w4, w5);
     frag1[1] = decode_mul1_2(w6, w7);
+  } else if constexpr (BPW == 25) {
+    // 2.5 bpw (K2 = 5, 20 uint32 words/tile): alternating 2-bit (even) and 3-bit (odd) steps (0xAAAA).
+    constexpr int WORDS = 20;
+    const int e_hi = (lane + 1) * 20;
+    const int i1 = (e_hi - 1) >> 5;
+    const int i0 = i1 == 0 ? (WORDS - 1) : (i1 - 1);
+    const int s2 = (-e_hi) & 31;
+    const uint32_t a = ptr[i0], b = ptr[i1];
+    const uint32_t t7 = __funnelshift_r(b, a, s2);
+    const uint32_t w7 = t7 & 0xffffu;
+    const uint32_t w6 = bfe16_const<3>(t7);
+    const uint32_t w5 = bfe16_const<5>(t7);
+    const uint32_t w4 = bfe16_const<8>(t7);
+    const uint32_t w3 = bfe16_const<10>(t7);
+    const uint32_t w2 = bfe16_const<13>(t7);
+    const uint32_t w1 = bfe16_const<15>(t7);
+    const uint32_t w0 = fshift(b, a, s2 + 18) & 0xffffu;
+    frag0[0] = decode_mul1_2(w0, w1);
+    frag0[1] = decode_mul1_2(w2, w3);
+    frag1[0] = decode_mul1_2(w4, w5);
+    frag1[1] = decode_mul1_2(w6, w7);
   } else if constexpr (BPW == 3) {
     constexpr int WORDS = 24;
     const int b1 = (t_offset + 257) * 3;

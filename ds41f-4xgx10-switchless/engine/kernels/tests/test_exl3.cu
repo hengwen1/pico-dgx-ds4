@@ -65,15 +65,21 @@ double cpu_decode_mul1(uint32_t w) {
   return double(__half2float(h)) * double(__half2float(k_inv)) + double(__half2float(k_bias));
 }
 
-// CPU reference reconstruct of [K/16, N/16, 16*bpw] uint16 trellis -> double W [K, N]
+// CPU reference reconstruct of [K/16, N/16, exl3_packed_u16(bpw)] uint16 trellis -> double W [K, N]
 std::vector<double> cpu_reconstruct_trellis(const std::vector<uint16_t>& trellis, int K, int N, int bpw) {
   std::vector<double> W((size_t)K * N, 0.0);
   const int k_blks = K / 16, n_blks = N / 16;
-  const int words = 8 * bpw;  // uint32s per 16x16 tile
+  const int k2 = dsk::exl3_k2(bpw);
+  const int pu16 = dsk::exl3_packed_u16(bpw);
+  const int words = 4 * k2;  // uint32s per 16x16 tile
+  const int total_bits = words * 32;
+  auto step_end = [k2](int t) -> int {
+    return (k2 % 2 == 0) ? (t + 1) * (k2 / 2) : ((t + 1) / 2) * k2 + ((t % 2 == 0) ? (k2 / 2) : 0);
+  };
   for (int kb = 0; kb < k_blks; ++kb) {
     for (int nb = 0; nb < n_blks; ++nb) {
       const uint32_t* ptr = reinterpret_cast<const uint32_t*>(
-          trellis.data() + ((size_t)kb * n_blks + nb) * (16 * bpw));
+          trellis.data() + ((size_t)kb * n_blks + nb) * pu16);
       // For each lane 0..31 -> 8 consecutive positions (t_offset = lane * 8 + q, q=0..7)
       for (int lane = 0; lane < 32; ++lane) {
         const int g = lane >> 2, t = lane & 3;
@@ -82,8 +88,8 @@ std::vector<double> cpu_reconstruct_trellis(const std::vector<uint16_t>& trellis
         const int ns[8] = {g, g, g, g, g + 8, g + 8, g + 8, g + 8};
         for (int q = 0; q < 8; ++q) {
           int t_off = lane * 8 + q;
-          int b0 = (t_off + 257) * bpw - 16;
-          int b1 = b0 + 16;
+          int b1 = step_end(t_off) + total_bits;
+          int b0 = b1 - 16;
           int i0 = b0 / 32;
           int i1 = (b1 - 1) / 32;
           int s0 = (i1 + 1) * 32 - b1;
@@ -146,7 +152,7 @@ RealExl3 load_real_exl3(const dsw::Checkpoint& ck, const std::string& prefix) {
   const auto& tt = ck.at(prefix + ".trellis");
   r.K = int(tt.shape[0] * 16);
   r.N = int(tt.shape[1] * 16);
-  r.bpw = int(tt.shape[2] / 16);
+  r.bpw = dsk::exl3_bpw_from_dim(tt.shape[2]);
   std::vector<uint8_t> raw;
   read_tensor(ck, prefix + ".trellis", raw);
   r.trellis.resize(raw.size() / 2);
@@ -244,40 +250,42 @@ void test_one_linear(const char* label, const std::vector<uint16_t>& trellis,
     check_rel(tag, hy, ref, 3e-3);
   }
 
-  // 3. Check gemm_exl3_p (prefill tcgen05 FP16) for M=197
+  // 3. Check gemm_exl3_p (prefill tcgen05 FP16) for M=64 (fused tc5) and M=197 (slab tc5)
   if (check_prefill) {
-    const int M = 197;
-    std::vector<__nv_bfloat16> hx((size_t)M * K);
-    for (auto& v : hx) v = __float2bfloat16_rn(dist(rng));
-    Dev<__nv_bfloat16> dx(hx.size()); dx.h2d(hx);
-    Dev<float> dy((size_t)M * N);
-    dsk::gemm_exl3_p(dx.p, M, d_tr.p, d_suh.p, d_svh.p, N, K, bpw, dy.p, nullptr, nullptr, nullptr);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    std::vector<float> hy; dy.d2h(hy);
-    // Check first 8 rows + last 4 rows against CPU FP64
-    std::vector<__nv_bfloat16> hx_sub(12 * K);
-    std::vector<float> hy_sub(12 * N);
-    for (int i = 0; i < 8; ++i) {
-      std::memcpy(&hx_sub[i * K], &hx[i * K], K * 2);
-      std::memcpy(&hy_sub[i * N], &hy[i * N], N * 4);
+    for (int M : {64, 197}) {
+      std::vector<__nv_bfloat16> hx((size_t)M * K);
+      for (auto& v : hx) v = __float2bfloat16_rn(dist(rng));
+      Dev<__nv_bfloat16> dx(hx.size()); dx.h2d(hx);
+      Dev<float> dy((size_t)M * N);
+      dsk::gemm_exl3_p(dx.p, M, d_tr.p, d_suh.p, d_svh.p, N, K, bpw, dy.p, nullptr, nullptr, nullptr);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      std::vector<float> hy; dy.d2h(hy);
+      // Check first 8 rows + last 4 rows against CPU FP64
+      std::vector<__nv_bfloat16> hx_sub(12 * K);
+      std::vector<float> hy_sub(12 * N);
+      for (int i = 0; i < 8; ++i) {
+        std::memcpy(&hx_sub[i * K], &hx[i * K], K * 2);
+        std::memcpy(&hy_sub[i * N], &hy[i * N], N * 4);
+      }
+      for (int i = 0; i < 4; ++i) {
+        int r = M - 4 + i;
+        std::memcpy(&hx_sub[(8 + i) * K], &hx[(size_t)r * K], K * 2);
+        std::memcpy(&hy_sub[(8 + i) * N], &hy[(size_t)r * N], N * 4);
+      }
+      auto ref = cpu_exl3_linear(hx_sub, cpu_w, suh, svh, 12, K, N);
+      char tag[64];
+      std::snprintf(tag, sizeof tag, "%s gemm_p M=%d (tc5)", label, M);
+      check_rel(tag, hy_sub, ref, 3e-3);
     }
-    for (int i = 0; i < 4; ++i) {
-      int r = M - 4 + i;
-      std::memcpy(&hx_sub[(8 + i) * K], &hx[(size_t)r * K], K * 2);
-      std::memcpy(&hy_sub[(8 + i) * N], &hy[(size_t)r * N], N * 4);
-    }
-    auto ref = cpu_exl3_linear(hx_sub, cpu_w, suh, svh, 12, K, N);
-    char tag[64];
-    std::snprintf(tag, sizeof tag, "%s gemm_p M=197 (tc5)", label);
-    check_rel(tag, hy_sub, ref, 3e-3);
   }
 }
 
 void test_real_moe(const dsw::Checkpoint& ck, int layer, int bpw, std::mt19937& rng) {
   // Load 8 real experts from `layer`, slice to TP=2 (I = 1152 = 9*128, D = 5120)
   const int E = 8, D = 5120, I_full = 2304, I = 1152;
-  const size_t w13_u16 = (size_t)(D / 16) * (I / 16) * (16 * bpw);
-  const size_t w2_u16 = (size_t)(I / 16) * (D / 16) * (16 * bpw);
+  const size_t pu16 = dsk::exl3_packed_u16(bpw);
+  const size_t w13_u16 = (size_t)(D / 16) * (I / 16) * pu16;
+  const size_t w2_u16 = (size_t)(I / 16) * (D / 16) * pu16;
   std::vector<uint16_t> hw1(E * w13_u16), hw3(E * w13_u16), hw2(E * w2_u16);
   std::vector<__half> hsu1(E * D), hsv1(E * I), hsu3(E * D), hsv3(E * I), hsu2(E * I), hsv2(E * D);
   std::vector<std::vector<double>> cpu_w1(E), cpu_w3(E), cpu_w2(E);
@@ -293,10 +301,10 @@ void test_real_moe(const dsw::Checkpoint& ck, int layer, int bpw, std::mt19937& 
     // Slice rank 0 of TP=2: w1/w3 dim1 [0..I/16), svh [0..I); w2 dim0 [0..I/16), suh [0..I)
     std::vector<uint16_t> t1(w13_u16), t3(w13_u16), t2(w2_u16);
     for (int kb = 0; kb < D / 16; ++kb) {
-      std::memcpy(&t1[(size_t)kb * (I / 16) * (16 * bpw)],
-                  &r1.trellis[(size_t)kb * (I_full / 16) * (16 * bpw)], (size_t)(I / 16) * (16 * bpw) * 2);
-      std::memcpy(&t3[(size_t)kb * (I / 16) * (16 * bpw)],
-                  &r3.trellis[(size_t)kb * (I_full / 16) * (16 * bpw)], (size_t)(I / 16) * (16 * bpw) * 2);
+      std::memcpy(&t1[(size_t)kb * (I / 16) * pu16],
+                  &r1.trellis[(size_t)kb * (I_full / 16) * pu16], (size_t)(I / 16) * pu16 * 2);
+      std::memcpy(&t3[(size_t)kb * (I / 16) * pu16],
+                  &r3.trellis[(size_t)kb * (I_full / 16) * pu16], (size_t)(I / 16) * pu16 * 2);
     }
     std::memcpy(t2.data(), r2.trellis.data(), w2_u16 * 2);
     std::memcpy(&hw1[e * w13_u16], t1.data(), w13_u16 * 2);
@@ -779,6 +787,34 @@ void test_exl3_helpers(std::mt19937& rng) {
     if (!ok) ++g_fails;
     std::printf("[%-26s] rel_l2=%.3e  %s\n", "gemv_exl3_shared_ffn", rel, ok ? "PASS" : "FAIL");
   }
+  // 6. gemm_bf16_p with BF16 output (yb != nullptr, yf == nullptr; used for 1214 unquantized engram.wkv)
+  {
+    const int M = 73, N = 512, K = 512;
+    std::vector<__nv_bfloat16> hx(M * K);
+    std::vector<__half> hw_f16(N * K);
+    for (auto& v : hx) v = __float2bfloat16_rn(nd(rng));
+    for (auto& v : hw_f16) v = __float2half(nd(rng));
+    Dev<__nv_bfloat16> dx(M * K), dw_bf(N * K), dyb(M * N);
+    Dev<__half> dw_f16(N * K);
+    Dev<uint8_t> dw_l2((size_t)N * K * 2);
+    Dev<float> dyf(M * N);
+    dx.h2d(hx); dw_f16.h2d(hw_f16);
+    dsk::f16_to_bf16(dw_f16.p, dw_bf.p, (size_t)N * K, 0);
+    dsk::tile_fp8(reinterpret_cast<const uint8_t*>(dw_bf.p), dw_l2.p, N, K * 2, 0);
+    dsk::gemm_bf16_p(dx.p, M, dw_l2.p, N, K, dyf.p, 0);
+    dsk::gemm_bf16_p(dx.p, M, dw_l2.p, N, K, nullptr, 0, dyb.p);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<float> hf; dyf.d2h(hf);
+    std::vector<__nv_bfloat16> hb; dyb.d2h(hb);
+    double max_diff = 0.0;
+    for (size_t i = 0; i < hf.size(); ++i) {
+      float ref_bf = __bfloat162float(__float2bfloat16_rn(hf[i]));
+      max_diff = std::max(max_diff, (double)std::fabs(__bfloat162float(hb[i]) - ref_bf));
+    }
+    bool ok = (max_diff == 0.0);
+    if (!ok) ++g_fails;
+    std::printf("[%-26s] max_diff=%.3e  %s\n", "gemm_bf16_p_yb (f16->l2)", max_diff, ok ? "PASS" : "FAIL");
+  }
 }
 
 }  // namespace
@@ -812,11 +848,12 @@ int main(int argc, char** argv) {
       // Cap N to <= 512 for fast CPU FP64 verification (still tests full K and multiple 128-pt Hadamard blocks!)
       int N_test = std::min(r.N, 512);
       if (N_test < r.N) {
-        std::vector<uint16_t> tr_sub((size_t)(r.K / 16) * (N_test / 16) * (16 * r.bpw));
+        const size_t pu16 = dsk::exl3_packed_u16(r.bpw);
+        std::vector<uint16_t> tr_sub((size_t)(r.K / 16) * (N_test / 16) * pu16);
         for (int kb = 0; kb < r.K / 16; ++kb)
-          std::memcpy(&tr_sub[(size_t)kb * (N_test / 16) * (16 * r.bpw)],
-                      &r.trellis[(size_t)kb * (r.N / 16) * (16 * r.bpw)],
-                      (size_t)(N_test / 16) * (16 * r.bpw) * 2);
+          std::memcpy(&tr_sub[(size_t)kb * (N_test / 16) * pu16],
+                      &r.trellis[(size_t)kb * (r.N / 16) * pu16],
+                      (size_t)(N_test / 16) * pu16 * 2);
         r.trellis = std::move(tr_sub);
         r.svh.resize(N_test);
         r.N = N_test;
@@ -830,26 +867,30 @@ int main(int argc, char** argv) {
       if (tt.shape[2] / 16 == 4) {
         auto r = load_real_exl3(ck, nm);
         int N_test = 512;
-        std::vector<uint16_t> tr_sub((size_t)(r.K / 16) * (N_test / 16) * (16 * r.bpw));
+        const size_t pu16 = dsk::exl3_packed_u16(r.bpw);
+        std::vector<uint16_t> tr_sub((size_t)(r.K / 16) * (N_test / 16) * pu16);
         for (int kb = 0; kb < r.K / 16; ++kb)
-          std::memcpy(&tr_sub[(size_t)kb * (N_test / 16) * (16 * r.bpw)],
-                      &r.trellis[(size_t)kb * (r.N / 16) * (16 * r.bpw)],
-                      (size_t)(N_test / 16) * (16 * r.bpw) * 2);
+          std::memcpy(&tr_sub[(size_t)kb * (N_test / 16) * pu16],
+                      &r.trellis[(size_t)kb * (r.N / 16) * pu16],
+                      (size_t)(N_test / 16) * pu16 * 2);
         r.svh.resize(N_test);
         test_one_linear(nm.c_str(), tr_sub, r.suh, r.svh, r.K, N_test, 4, rng, true);
         break;
       }
     }
-    // Test real MoE on layers.0 (3 bpw) and layers.18 (2 bpw)!
-    test_real_moe(ck, 0, 3, rng);
-    test_real_moe(ck, 18, 2, rng);
+    // Test real MoE on layers.0 (3 bpw) and layers.18 (2 or 2.5 bpw)!
+    const int l0_bpw = dsk::exl3_bpw_from_dim(ck.at("layers.0.ffn.experts.0.w1.trellis").shape[2]);
+    const int l18_bpw = dsk::exl3_bpw_from_dim(ck.at("layers.18.ffn.experts.0.w1.trellis").shape[2]);
+    test_real_moe(ck, 0, l0_bpw, rng);
+    test_real_moe(ck, 18, l18_bpw, rng);
   } else {
-    // Synthetic self-contained test across all bitrates bpw = 2..8
+    // Synthetic self-contained test across all bitrates bpw = 2, 2.5 (25), 3..8
     std::uniform_int_distribution<int> u16d(0, 65535);
     std::uniform_real_distribution<float> sd(-1.0f, 1.0f);
-    for (int bpw : {2, 3, 4, 5, 6, 7, 8}) {
+    for (int bpw : {2, 25, 3, 4, 5, 6, 7, 8}) {
       const int K = 512, N = 256;
-      std::vector<uint16_t> tr((size_t)(K / 16) * (N / 16) * (16 * bpw));
+      const size_t pu16 = dsk::exl3_packed_u16(bpw);
+      std::vector<uint16_t> tr((size_t)(K / 16) * (N / 16) * pu16);
       for (auto& v : tr) v = uint16_t(u16d(rng));
       std::vector<__half> suh(K), svh(N);
       for (auto& v : suh) v = __float2half(sd(rng) < 0 ? -0.1f : 0.1f);

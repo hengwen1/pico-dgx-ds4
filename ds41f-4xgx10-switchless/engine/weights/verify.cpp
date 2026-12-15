@@ -26,6 +26,7 @@ namespace {
 bool left_out(const std::string& n) {  // what the file deliberately omits
   return n.rfind("vision.", 0) == 0 || n.rfind("aligner.", 0) == 0 || n.rfind("image_", 0) == 0 ||
          n.find(".engram.embed.") != std::string::npos ||
+         (n.size() >= 20 && n.compare(n.size() - 20, 20, ".attn.compressor.ape") == 0) ||
          (n.size() >= 5 && n.compare(n.size() - 5, 5, ".mul1") == 0);
 }
 

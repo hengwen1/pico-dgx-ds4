@@ -57,8 +57,8 @@ impl Encoding {
     pub fn parse(s: &str) -> Result<Self, EncodeError> {
         match s {
             "v4.1" | "v41" => Ok(Encoding::V41),
-            "1017" | "v4.1-1017" => Ok(Encoding::V41_1017),
-            _ => Err(err(format!("unknown encoding `{s}`: v4.1 or 1017"))),
+            "1017" | "v4.1-1017" | "1214" | "v4.1-1214" => Ok(Encoding::V41_1017),
+            _ => Err(err(format!("unknown encoding `{s}`: v4.1, 1017, or 1214"))),
         }
     }
 
@@ -1153,6 +1153,8 @@ const CALL_END: &str = "</｜DSML｜ invoke";
 const PARAM_START: &str = "<｜DSML｜ parameter";
 const PARAM_END: &str = "/｜DSML｜ parameter";
 const TC_START: &str = "\n\n<｜DSML｜ calls";
+const TC_START_SINGLE_NL: &str = "\n<｜DSML｜ calls";
+const TC_START_BARE: &str = "<｜DSML｜ calls";
 
 /// Incremental version of parse_message_from_completion_text for streamed output. Feed decoded text
 /// as it arrives: reasoning and content come out as soon as they cannot be the start of a marker,
@@ -1302,6 +1304,16 @@ impl StreamParser {
 
     fn fail(&mut self, out: &mut Vec<Delta>) {
         let raw = self.unparsed(&self.buf);
+        let mut end = raw.len().min(160);
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        eprintln!(
+            "dsfront: StreamParser degraded to Phase::Raw from {:?} (calls={}, preview={:?})",
+            self.phase,
+            self.calls,
+            &raw[..end]
+        );
         self.buf.clear();
         self.pos = 0;
         self.scan = 0;
@@ -1349,8 +1361,23 @@ impl StreamParser {
                 }
                 Phase::Content | Phase::Raw => {
                     let eos = self.buf.find(EOS);
-                    let tc = if self.phase == Phase::Content { self.buf.find(TC_START) } else { None };
-                    if let Some(e) = eos.filter(|&e| tc.map_or(true, |t| e < t)) {
+                    let tc = if self.phase == Phase::Content {
+                        let mut best: Option<(usize, usize)> = None;
+                        for pat in [TC_START, TC_START_SINGLE_NL] {
+                            if let Some(p) = self.buf.find(pat) {
+                                if best.map_or(true, |(bp, _)| p < bp) {
+                                    best = Some((p, pat.len()));
+                                }
+                            }
+                        }
+                        if self.buf.starts_with(TC_START_BARE) {
+                            best = Some((0, TC_START_BARE.len()));
+                        }
+                        best
+                    } else {
+                        None
+                    };
+                    if let Some(e) = eos.filter(|&e| tc.map_or(true, |(t, _)| e < t)) {
                         if e > 0 {
                             out.push(Delta::Content(self.buf[..e].to_string()));
                         }
@@ -1359,15 +1386,19 @@ impl StreamParser {
                         self.phase = Phase::Done;
                         return;
                     }
-                    if let Some(t) = tc {
+                    if let Some((t, pat_len)) = tc {
                         if t > 0 {
                             out.push(Delta::Content(self.buf[..t].to_string()));
                         }
-                        self.consume(t + TC_START.len());
+                        self.consume(t + pat_len);
                         self.phase = Phase::ExpectCall;
                         continue;
                     }
-                    let markers: &[&str] = if self.phase == Phase::Content { &[EOS, TC_START] } else { &[EOS] };
+                    let markers: &[&str] = if self.phase == Phase::Content {
+                        &[EOS, TC_START, TC_START_SINGLE_NL, TC_START_BARE]
+                    } else {
+                        &[EOS]
+                    };
                     let keep = if at_end { 0 } else { Self::holdback(&self.buf, markers) };
                     let n = self.buf.len() - keep;
                     if n > 0 {
@@ -1601,5 +1632,32 @@ mod tests {
         assert_eq!(calls, whole.tool_calls);
         assert_eq!(calls[0].1, "{\"path\": \"a.txt\", \"n\": 3}");
         assert!(p.saw_eos);
+    }
+
+    #[test]
+    fn stream_parser_tolerant_tool_boundaries_and_raw_fallback() {
+        let bare = "thought</think><｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+        let mut p1 = StreamParser::new(ThinkingMode::Thinking);
+        let mut out1 = Vec::new();
+        for ch in bare.chars().collect::<Vec<_>>().chunks(2) {
+            p1.push(&ch.iter().collect::<String>(), &mut out1);
+        }
+        p1.finish(&mut out1);
+        assert_eq!(p1.tool_calls_seen(), 1);
+
+        let single_nl = "ok\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ls\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let mut p2 = StreamParser::new(ThinkingMode::Chat);
+        let mut out2 = Vec::new();
+        p2.push(single_nl, &mut out2);
+        p2.finish(&mut out2);
+        assert_eq!(p2.tool_calls_seen(), 1);
+
+        let broken = "thought</think><｜DSML｜ calls>broken";
+        let mut p3 = StreamParser::new(ThinkingMode::Thinking);
+        let mut out3 = Vec::new();
+        p3.push(broken, &mut out3);
+        p3.finish(&mut out3);
+        assert_eq!(p3.tool_calls_seen(), 0);
+        assert!(out3.iter().any(|d| matches!(d, Delta::Content(s) if s.contains("broken"))));
     }
 }
